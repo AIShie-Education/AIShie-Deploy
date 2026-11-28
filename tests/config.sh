@@ -189,6 +189,10 @@ $want"
 [ "$(jq -c '[.. | objects | select(.handler? == "reverse_proxy") | .headers.request.set["X-Forwarded-For"]]' <<< "${adapted:-null}")" = \
   '[["{http.vars.client_ip}"],["{http.vars.client_ip}"],["{http.vars.client_ip}"]]' ] ||
   fail "a proxy does not give X-Forwarded-For as {client_ip}: $(jq -c '[.. | objects | select(.handler? == "reverse_proxy") | .headers]' <<< "${adapted:-null}")"
+# Core's MCP and the runtime's conversation SSE are never buffered. The web's
+# ordinary responses keep Caddy's default flushing policy.
+[ "$(jq -c '[.. | objects | select(.handler? == "reverse_proxy") | select(.upstreams[0].dial == "core:8080" or .upstreams[0].dial == "runtime:9091") | .flush_interval]' <<< "${adapted:-null}")" = '[-1,-1]' ] ||
+  fail "Core MCP or runtime chat SSE is buffered: $(jq -c '[.. | objects | select(.handler? == "reverse_proxy") | {dial: .upstreams[0].dial, flush_interval}]' <<< "${adapted:-null}")"
 [ "$(jq -c '[.apps.http.servers[] | .trusted_proxies, .client_ip_headers | select(. != null)]' <<< "${adapted:-null}")" = '[]' ] ||
   fail "Caddy believes a proxy, with nothing in front"
 [ "$(jq -c '.apps.tls.automation // null' <<< "${adapted:-null}")" = null ] || fail "Caddy's certificates are not its defaults: $(jq -c .apps.tls <<< "$adapted")"

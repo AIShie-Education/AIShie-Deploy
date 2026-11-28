@@ -35,6 +35,8 @@
 	handle @core {
 		reverse_proxy core:8080 {
 			header_up X-Forwarded-For {client_ip}
+			# MCP must reach the client as written, never held back in a buffer.
+			flush_interval -1
 		}
 	}
 
@@ -47,6 +49,9 @@
 		request_header -Cookie
 		reverse_proxy runtime:9091 {
 			header_up X-Forwarded-For {client_ip}
+			# The runtime owns conversation SSE: drafts and messages reach the
+			# browser as they are written, never held back in a buffer.
+			flush_interval -1
 		}
 	}
 
