@@ -22,9 +22,9 @@
 
 	# AIshie Core: the API, the MCP endpoint and the health check. Not
 	# compressed: the MCP endpoint streams. And the documents an MCP client
-	# looks for before it signs in with OAuth: Core answers them, today with
-	# a JSON 404 (it has no OAuth), where the web would answer its page with
-	# 200 and a client would take that for an authorization server.
+	# looks for before it signs in with OAuth: Core answers its metadata for
+	# /mcp and a JSON 404 for the rest, where the web would answer its page
+	# with 200 and a client would take that for an authorization server.
 	#
 	# Each proxy below gives X-Forwarded-For as the one address Caddy takes
 	# the client to be ({client_ip}): the connection's, or, from the front
