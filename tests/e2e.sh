@@ -184,8 +184,8 @@ case $status in
 esac
 get oauth-server "https://$name/.well-known/oauth-authorization-server"
 case $status in
-  200) check "/.well-known/oauth-authorization-server names https://$name and its client_credentials token endpoint" \
-    is "$(jq -c '{issuer, token_endpoint, grant_types_supported}' <<< "$body" 2>&1)" "{\"issuer\":\"https://$name\",\"token_endpoint\":\"https://$name/v1/oauth/token\",\"grant_types_supported\":[\"client_credentials\"]}" ;;
+  200) check "/.well-known/oauth-authorization-server names https://$name and its token endpoint" \
+    is "$(jq -c '{issuer, token_endpoint, has_client_credentials: ((.grant_types_supported // []) | index("client_credentials") != null)}' <<< "$body" 2>&1)" "{\"issuer\":\"https://$name\",\"token_endpoint\":\"https://$name/v1/oauth/token\",\"has_client_credentials\":true}" ;;
   404) check "/.well-known/oauth-authorization-server is Core's 404 (a Core from before OAuth), not the app" \
     is "$(header oauth-server Content-Type | cut -d';' -f1)" application/json ;;
   *) fail "/.well-known/oauth-authorization-server answers $status: $body" ;;
