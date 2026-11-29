@@ -171,12 +171,27 @@ case $status in
 esac
 get mcp "https://$name/mcp" -X POST -H 'Content-Type: application/json' -d '{}'
 check "/mcp is Core's: it wants a token" is "$status" 401
-# An MCP client asks these before it signs in with OAuth; Core has none, and
-# says so, where the web's page would pass for an authorization server.
-for p in /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server; do
-  get wellknown "https://$name$p"
-  check "$p is Core's 404, not the app" is "$status $(header wellknown Content-Type | cut -d';' -f1)" "404 application/json"
-done
+# An MCP client asks these before it signs in with OAuth: Core's metadata for
+# /mcp and its client_credentials token endpoint (or Core's 404 on a Core from
+# before OAuth), never the web's page.
+get oauth-resource "https://$name/.well-known/oauth-protected-resource"
+case $status in
+  200) check "/.well-known/oauth-protected-resource names https://$name/mcp and https://$name" \
+    is "$(jq -c '{resource, authorization_servers}' <<< "$body" 2>&1)" "{\"resource\":\"https://$name/mcp\",\"authorization_servers\":[\"https://$name\"]}" ;;
+  404) check "/.well-known/oauth-protected-resource is Core's 404 (a Core from before OAuth), not the app" \
+    is "$(header oauth-resource Content-Type | cut -d';' -f1)" application/json ;;
+  *) fail "/.well-known/oauth-protected-resource answers $status: $body" ;;
+esac
+get oauth-server "https://$name/.well-known/oauth-authorization-server"
+case $status in
+  200) check "/.well-known/oauth-authorization-server names https://$name and its client_credentials token endpoint" \
+    is "$(jq -c '{issuer, token_endpoint, grant_types_supported}' <<< "$body" 2>&1)" "{\"issuer\":\"https://$name\",\"token_endpoint\":\"https://$name/v1/oauth/token\",\"grant_types_supported\":[\"client_credentials\"]}" ;;
+  404) check "/.well-known/oauth-authorization-server is Core's 404 (a Core from before OAuth), not the app" \
+    is "$(header oauth-server Content-Type | cut -d';' -f1)" application/json ;;
+  *) fail "/.well-known/oauth-authorization-server answers $status: $body" ;;
+esac
+get wellknown "https://$name/.well-known/oauth-protected-resource/mcp"
+check "/.well-known/oauth-protected-resource/mcp is Core's 404, not the app" is "$status $(header wellknown Content-Type | cut -d';' -f1)" "404 application/json"
 
 # The first administrator, with the password on standard input, who then
 # signs in with it through Caddy (POST /v1/auth/login), as the web's sign-in
