@@ -66,6 +66,10 @@ services:
       # the front end sends the runtime as the person signed in. The same
       # bytes as the runtime's API_AUDIENCE below.
       RUNTIME_AUDIENCES: https://${HOST}/runtime
+      # Internal runtime URL for Core-initiated document transcription via
+      # Ed25519 service assertions.
+      RUNTIME_URL: http://runtime:9091/runtime
+      TRANSCRIBE: "true"
     volumes:
       # The files people upload (BLOB_FS_ROOT=/data/blobs), in a directory
       # setup-server.sh gives to Core's user, when Core keeps them on this
