@@ -304,5 +304,48 @@ said "docker run --rm --entrypoint /usr/local/bin/aishie-core IMAGE help | grep 
 setup not-root
 if NOT_ROOT=1000 setup_server test.aishie.app edge; then fail "ran as non-root"; fi
 
+# Legacy 0.3.x five-container upgrade: adds TENANT_IMAGE, backs up DBs, retires legacy containers.
+setup legacy-upgrade
+mkdir -p "$AISHIE_ETC/runtime/secrets/core" "$AISHIE_ETC/runtime/secrets/kek" "$AISHIE_ETC/runtime/agents" "$AISHIE_STATE" "$FAKE/legacy"
+cat > "$AISHIE_ETC/aishie.env" <<EOF
+HOST=test.aishie.app
+ENVIRONMENT=edge
+CORE_IMAGE=$REG/aishie-core:edge
+RUNTIME_IMAGE=$REG/aishie-agent-runtime:edge
+WEB_IMAGE=$REG/aishie-frontend:edge
+AISHIE_SUBNET=172.30.83.0/24
+AISHIE_CADDY_IP=172.30.83.10
+RUNTIME_STOP_GRACE=30s
+EOF
+echo "DATABASE_URL=postgres://aishie_core:pw@postgres:5432/aishie_core?sslmode=disable" > "$AISHIE_ETC/core.env"
+echo "SIGNING_KEY=keep-signing" >> "$AISHIE_ETC/core.env"
+echo "SECRETS_KEY=$(openssl rand -base64 32)" >> "$AISHIE_ETC/core.env"
+echo "POSTGRES_PASSWORD=pg" > "$AISHIE_ETC/postgres.env"
+echo "DATABASE_URL=postgres://aishie_runtime:pw@postgres:5432/aishie_runtime?sslmode=disable" > "$AISHIE_ETC/runtime.env"
+printf 'aissvc_keep\n' > "$AISHIE_ETC/runtime/secrets/core/agent_runtime"
+openssl rand -base64 32 > "$AISHIE_ETC/runtime/secrets/kek/v1"
+chmod 600 "$AISHIE_ETC"/*.env "$AISHIE_ETC/runtime/secrets/core/agent_runtime"
+chmod 640 "$AISHIE_ETC/runtime/secrets/kek/v1"
+touch "$AISHIE_STATE/core.last" "$AISHIE_STATE/runtime.checked" "$AISHIE_STATE/web.failed"
+for lc in aishie-web-1 aishie-core-1 aishie-runtime-1 aishie-postgres-1; do
+  echo running > "$FAKE/legacy/$lc"
+done
+echo running > "$FAKE/legacy/aishie-caddy-1"
+setup_server test.aishie.app edge || fail "legacy-upgrade: exit $?: $(cat "$FAKE/out")"
+[ "$(setting aishie.env CORE_IMAGE)" = "$REG/aishie-core:edge" ] || fail "legacy CORE_IMAGE altered"
+[ "$(setting aishie.env TENANT_IMAGE)" = "$REG/aishie-tenant:edge" ] || fail "TENANT_IMAGE=$(setting aishie.env TENANT_IMAGE)"
+[ "$(setting aishie.env TENANT_STOP_GRACE)" = 60s ] || fail "TENANT_STOP_GRACE"
+for lc in aishie-web-1 aishie-core-1 aishie-runtime-1 aishie-postgres-1; do
+  [ ! -e "$FAKE/legacy/$lc" ] || fail "$lc was not removed"
+  said "retired legacy container $lc" || fail "missing retire message for $lc"
+done
+[ -e "$FAKE/legacy/aishie-caddy-1" ] || fail "caddy container should not be retired"
+ls "$AISHIE_BACKUPS"/core-pre-single-tenant-*.dump >/dev/null 2>&1 || fail "missing core pre-migration dump"
+ls "$AISHIE_BACKUPS"/runtime-pre-single-tenant-*.dump >/dev/null 2>&1 || fail "missing runtime pre-migration dump"
+grep -q "^TENANT_REF=$REG/aishie-tenant@sha256:$A$" "$AISHIE_STATE/images.env" || fail "tenant not deployed after legacy upgrade"
+for sf in core.last runtime.checked web.failed; do
+  [ ! -e "$AISHIE_STATE/$sf" ] || fail "legacy state file remained: $sf"
+done
+
 [ "$failed" = 0 ] && echo "setup-server.sh: ok"
 exit "$failed"

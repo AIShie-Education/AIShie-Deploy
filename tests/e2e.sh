@@ -426,6 +426,8 @@ kek_meta=$(docker exec "$c1" sh -eu -c '
 ')
 check "kek/v1 has 0640 0:65532 and decodes to 32 bytes" is "$kek_meta" "640 0:65532 32"
 cred_sha_before=$(docker exec "$c1" sha256sum /secrets/core/agent_runtime | cut -d ' ' -f 1)
+check "pg_dump as postgres user succeeds over Unix socket" \
+  docker exec -u postgres "$c1" sh -c 'pg_dump -U postgres -Fc aishie_core >/dev/null && pg_dump -U postgres -Fc aishie_runtime >/dev/null'
 
 echo "== Step 4: Nginx routing, CSP frame-ancestors, cache headers, :9090 hidden"
 check "Nginx config includes proxy_set_header Cookie \"\"; on /runtime/api/" \

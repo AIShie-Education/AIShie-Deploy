@@ -256,16 +256,46 @@ hand, pin a service to an image, by digest or by tag, and it is deployed
 by the same sequence (backup, `migrate up`, the switch, the health check):
 
 ```
-aishie-update --pin core sha256:<digest>                  # the digest from the log or --status
-aishie-update --pin core ghcr.io/aishie-education/aishie-core:1.2.2
+aishie-update --pin tenant sha256:<digest>                  # the digest from the log or --status
+aishie-update --pin tenant ghcr.io/aishie-education/aishie-tenant:0.4.0
 ```
 
 A pinned service is left alone by the runs after, whatever its channel
-says, until `aishie-update --unpin core`. The new schema stays, and the
+says, until `aishie-update --unpin tenant`. The new schema stays, and the
 release before works with it, but for Core's migration 0027; going back
 further than one release means restoring a backup. Never run
 `migrate down`: it deletes data. The one exception is going back past
 Core's migration 0027, below.
+
+## Upgrading from 0.3.x to 0.4.0
+
+`0.3.x` ran five containers (`caddy`, `postgres`, `core`, `runtime`, `web`);
+`0.4.0` merges Core, Agent Runtime (+ Node runner), Frontend, Nginx, and
+PostgreSQL 18 into one `tenant` container beside `caddy`. Database volumes
+(`aishie_postgres`), uploaded blobs (`/srv/aishie/core`), secrets and env files
+(`/etc/aishie/`), and Caddy certificates stay in place (`init-env.sh` rewrites
+`@postgres:5432/` to `@127.0.0.1:5432/` automatically):
+
+- **On `edge` (or `staging`):**
+
+  ```
+  git -C ~/AIShie-Deploy pull --ff-only
+  sh ~/AIShie-Deploy/setup-server.sh <host> edge
+  ```
+
+- **On `stable` (or `production`):**
+
+  ```
+  git -C ~/AIShie-Deploy pull --ff-only
+  grep -q '^TENANT_IMAGE=' /etc/aishie/aishie.env || echo 'TENANT_IMAGE=ghcr.io/aishie-education/aishie-tenant:0.4.0' >> /etc/aishie/aishie.env
+  sh ~/AIShie-Deploy/setup-server.sh <host> stable
+  ```
+
+`setup-server.sh` appends `TENANT_IMAGE` if missing, backs up `aishie_core`
+and `aishie_runtime` from `aishie-postgres-1`, retires the old `web`, `core`,
+`runtime`, and `postgres` containers, updates `/opt/aishie`, and deploys `tenant`.
+Any custom YAML agent in `/etc/aishie/runtime/agents/*.yaml` pointing at
+`http://core:8080` should be updated to `http://127.0.0.1`.
 
 ### Rolling back past Core's migration 0027
 
@@ -401,12 +431,12 @@ the service, recreate its database from the dump, then run the image that
 was running when the backup was taken (the log says which), pinned:
 
 ```
-aishie compose stop core
-aishie compose exec postgres dropdb -U postgres aishie_core
-aishie compose exec postgres createdb -U postgres -O aishie_core aishie_core
-aishie compose exec -T postgres pg_restore -U postgres --exit-on-error --no-owner --role=aishie_core -d aishie_core < /var/backups/aishie/<file>.dump
-aishie-update --pin core sha256:<the digest from then>
-aishie compose up -d core      # starts it again when that digest is the one deployed already
+aishie compose exec -T tenant s6-svc -d /run/service/core
+aishie compose exec -u postgres tenant dropdb -U postgres aishie_core
+aishie compose exec -u postgres tenant createdb -U postgres -O aishie_core aishie_core
+aishie compose exec -T -u postgres tenant pg_restore -U postgres --exit-on-error --no-owner --role=aishie_core -d aishie_core < /var/backups/aishie/<file>.dump
+aishie-update --pin tenant sha256:<the digest from then>
+aishie compose exec -T tenant s6-svc -u /run/service/core
 ```
 
 The runtime's is the same with `runtime` and `aishie_runtime`. Answers the
@@ -955,7 +985,7 @@ Framing goes two ways, and this stack allows both.
   both files:
 
   ```
-  aishie compose exec postgres psql -U postgres -c '\password aishie_core'   # asks for it twice, and logs nothing
+  aishie compose exec -u postgres tenant psql -U postgres -c '\password aishie_core'   # asks for it twice, and logs nothing
   ```
 
   then write it in `AISHIE_CORE_DB_PASSWORD` in `postgres.env` and in
@@ -1082,16 +1112,16 @@ repository on the server:
 
 ```
 systemctl stop aishie-update.timer
-aishie compose stop core runtime web
-aishie compose exec -T postgres pg_dumpall -U postgres > /var/backups/aishie/all-before-19.sql
+aishie compose exec -T tenant s6-svc -d /run/service/core /run/service/runtime /run/service/nginx
+aishie compose exec -T -u postgres tenant pg_dumpall -U postgres > /var/backups/aishie/all-before-19.sql
 aishie compose down                        # the containers; the volumes stay
 docker run --rm -v aishie_postgres:/from:ro -v /var/backups/aishie:/to postgres:18 \
   tar -C /from -czf /to/postgres-18-volume.tgz .   # the old files, while the disk allows
 docker volume rm aishie_postgres           # only with the dump in hand, and a copy of it elsewhere
 install -m 644 AIShie-Deploy/stack.yaml /opt/aishie/   # the new copy's, which names the new version
-aishie compose up -d --wait postgres       # empty, on the new version; the init script makes the roles and databases
-aishie compose exec -T postgres psql -U postgres -d postgres < /var/backups/aishie/all-before-19.sql
-aishie compose up -d
+aishie compose up -d --wait tenant         # empty, on the new version; s6-overlay initializes the roles and databases
+aishie compose exec -T -u postgres tenant psql -U postgres -d postgres < /var/backups/aishie/all-before-19.sql
+aishie compose up -d --force-recreate tenant
 sh AIShie-Deploy/setup-server.sh <name> <environment>   # the rest of the new copy; it turns the timer on again
 ```
 
@@ -1340,7 +1370,7 @@ sign-in attempts by address, in memory); the runtime's audit records each
 change made through its API with the address it came from:
 
 ```
-aishie compose exec -T postgres psql -U postgres -d aishie_runtime -Atc 'SELECT at, ip, action FROM audit ORDER BY id DESC LIMIT 5'
+aishie compose exec -T -u postgres tenant psql -U postgres -d aishie_runtime -Atc 'SELECT at, ip, action FROM audit ORDER BY id DESC LIMIT 5'
 ```
 
 After someone tries a key or pauses an agent in the site, the address is

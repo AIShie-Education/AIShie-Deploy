@@ -274,6 +274,59 @@ EOF
   echo "wrote $f"
 }
 
+# migrate_legacy_settings ENVIRONMENT: adds TENANT_IMAGE and TENANT_STOP_GRACE
+# to a pre-0.4.0 multi-container aishie.env that lacks TENANT_IMAGE=, leaving
+# every existing line, permission and inode intact.
+migrate_legacy_settings() {
+  f=$ETC/aishie.env
+  [ -e "$f" ] || return 0
+  if grep -q '^TENANT_IMAGE=' "$f"; then
+    return 0
+  fi
+  if [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+  if [ "$1" = edge ]; then
+    printf 'TENANT_IMAGE=%s/aishie-tenant:edge\n' "$REGISTRY" >> "$f"
+  else
+    printf 'TENANT_IMAGE=\n' >> "$f"
+  fi
+  if ! grep -q '^TENANT_STOP_GRACE=' "$f"; then
+    printf 'TENANT_STOP_GRACE=60s\n' >> "$f"
+  fi
+  echo "migrated $f for the single-tenant stack (added TENANT_IMAGE)"
+}
+
+# retire_legacy_containers: when upgrading from the 0.3.x five-container stack,
+# backs up both databases from aishie-postgres-1 (if running), then stops and
+# removes the retired web, core, runtime and postgres containers while keeping
+# caddy and all volumes intact.
+retire_legacy_containers() {
+  legacy=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^aishie-(web|core|runtime|postgres)-[0-9]+$' || true)
+  [ -n "$legacy" ] || return 0
+  say "Retiring legacy multi-container services"
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'aishie-postgres-1'; then
+    mkdir -p "$BACKUPS"
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    for db_svc in core runtime; do
+      bf=$BACKUPS/$db_svc-pre-single-tenant-$ts.dump
+      if docker exec -u postgres aishie-postgres-1 pg_dump -U postgres -Fc "aishie_$db_svc" > "$bf.part" && [ -s "$bf.part" ]; then
+        mv "$bf.part" "$bf"
+        echo "backed up aishie_$db_svc before single-tenant migration: $bf"
+      else
+        rm -f "$bf.part"
+        die "pre-migration backup of aishie_$db_svc failed; legacy containers were left running"
+      fi
+    done
+  fi
+  for svc in web core runtime postgres; do
+    for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^aishie-${svc}-[0-9]+$" || true); do
+      docker stop -t 60 "$c" >/dev/null 2>&1 || true
+      docker rm -f "$c" >/dev/null 2>&1 || true
+      echo "retired legacy container $c"
+    done
+  done
+  rm -f "$STATE"/core.* "$STATE"/runtime.* "$STATE"/web.*
+}
+
 # write_secrets: postgres.env, core.env and runtime.env, together, with
 # generated passwords, SIGNING_KEY and SECRETS_KEY, unless they are there.
 # They hold the same passwords, so one is never written without the others.
@@ -585,6 +638,7 @@ main() {
 
   say "Settings and secrets in $ETC"
   write_settings "$name" "$environment"
+  migrate_legacy_settings "$environment"
   if [ ! -e "$ETC/postgres.env" ] && docker volume inspect aishie_postgres >/dev/null 2>&1; then
     cat >&2 <<MSG
 The database's volume aishie_postgres is there, but $ETC/postgres.env is
@@ -653,6 +707,7 @@ MSG
     echo "not updating: stable's channel is not set yet (below)"
     runtime_credential
   else
+    if [ -z "$pull_left" ]; then retire_legacy_containers; fi
     say "The first update (aishie-update)"
     "$BIN/aishie-update" || { failed=1; echo "aishie-update stopped (above): docs/troubleshooting.md" >&2; }
     runtime_credential

@@ -12,7 +12,25 @@ pgdata=${PGDATA:-/var/lib/postgresql/18/docker}
 install -d -m 755 -o postgres -g postgres "$(dirname "$pgdata")"
 install -d -m 700 -o postgres -g postgres "$pgdata"
 
+write_pg_hba() {
+  cat > "$pgdata/pg_hba.conf.new" <<'EOF'
+# Local connections for single-tenant container: peer over Unix socket for
+# backup/maintenance, scram-sha-256 over loopback TCP for Core & Runtime.
+local   all             postgres                                peer
+local   all             all                                     scram-sha-256
+host    all             all             127.0.0.1/32            scram-sha-256
+host    all             all             ::1/128                 scram-sha-256
+EOF
+  chmod 600 "$pgdata/pg_hba.conf.new"
+  chown postgres:postgres "$pgdata/pg_hba.conf.new"
+  mv "$pgdata/pg_hba.conf.new" "$pgdata/pg_hba.conf"
+}
+
 if [ -s "$pgdata/PG_VERSION" ]; then
+  if [ -f "$pgdata/pg_hba.conf" ] && grep -Eq '^host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1/32[[:space:]]+trust' "$pgdata/pg_hba.conf"; then
+    echo "init-postgres: hardening legacy pg_hba.conf for single-tenant loopback"
+    write_pg_hba
+  fi
   exit 0
 fi
 
@@ -40,16 +58,9 @@ rm -f "$pwfile"
   printf "unix_socket_directories = '/var/run/postgresql'\n"
 } >> "$pgdata/postgresql.conf"
 
-cat > "$pgdata/pg_hba.conf" <<'EOF'
-# Local connections for single-tenant container: peer over Unix socket for
-# backup/maintenance, scram-sha-256 over loopback TCP for Core & Runtime.
-local   all             postgres                                peer
-local   all             all                                     scram-sha-256
-host    all             all             127.0.0.1/32            scram-sha-256
-host    all             all             ::1/128                 scram-sha-256
-EOF
-chmod 600 "$pgdata/pg_hba.conf" "$pgdata/postgresql.conf"
-chown postgres:postgres "$pgdata/pg_hba.conf" "$pgdata/postgresql.conf"
+write_pg_hba
+chmod 600 "$pgdata/postgresql.conf"
+chown postgres:postgres "$pgdata/postgresql.conf"
 
 echo "init-postgres: creating databases aishie_core and aishie_runtime"
 s6-setuidgid postgres pg_ctl -D "$pgdata" -o "-c listen_addresses=''" -w start >/dev/null
