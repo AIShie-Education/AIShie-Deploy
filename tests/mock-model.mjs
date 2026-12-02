@@ -96,13 +96,23 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
+  const firstTurn = !hasToolResult(messages);
+  const secondTurn = !firstTurn && !hasCallRead(messages);
+  const documentId = secondTurn ? extractDocumentId(messages) : '';
+  if (secondTurn && !documentId) {
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'could not extract document_id from search tool result' } }));
+    return;
+  }
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
   });
 
-  if (!hasToolResult(messages)) {
+  if (firstTurn) {
+    await sleep(600);
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-1',
       object: 'chat.completion.chunk',
@@ -138,13 +148,8 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
-  if (!hasCallRead(messages)) {
-    const documentId = extractDocumentId(messages);
-    if (!documentId) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'could not extract document_id from search tool result' } }));
-      return;
-    }
+  if (secondTurn) {
+    await sleep(500);
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-2',
       object: 'chat.completion.chunk',
@@ -180,9 +185,10 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
+  await sleep(400);
   const pieces = ['Quicksort ', 'chooses ', 'a pivot.'];
   for (let i = 0; i < pieces.length; i += 1) {
-    if (i > 0) await sleep(150);
+    if (i > 0) await sleep(250);
     const delta = i === 0 ? { role: 'assistant', content: pieces[i] } : { content: pieces[i] };
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-3',
@@ -192,7 +198,7 @@ async function handleChatCompletions(req, res) {
       choices: [{ index: 0, delta, finish_reason: null }],
     });
   }
-  await sleep(50);
+  await sleep(200);
   writeSseChunk(res, {
     id: 'chatcmpl-e2e-3',
     object: 'chat.completion.chunk',
