@@ -2,6 +2,7 @@
 # Initialize PostgreSQL on first boot and create isolated databases/roles
 # (aishie_core owned by aishie_core; aishie_runtime owned by aishie_runtime).
 set -eu
+export PATH="/command:/usr/lib/postgresql/18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 umask 077
 
 # shellcheck disable=SC1091

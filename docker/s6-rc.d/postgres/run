@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export PATH="/command:/usr/lib/postgresql/18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 # shellcheck disable=SC1091
 . /run/aishie/postgres.env
 

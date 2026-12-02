@@ -76,12 +76,32 @@ async function handleChatCompletions(req, res) {
 
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const model = typeof body.model === 'string' && body.model ? body.model : 'e2e-model';
-  const stream = body.stream !== false;
+  const stream = body.stream === true;
   const created = Math.floor(Date.now() / 1000);
 
   if (!stream) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'mock-model expects stream=true' } }));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-probe',
+      object: 'chat.completion',
+      created,
+      model,
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: 'OK' },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 6, completion_tokens: 1, total_tokens: 7 },
+    }));
+    return;
+  }
+
+  const firstTurn = !hasToolResult(messages);
+  const secondTurn = !firstTurn && !hasCallRead(messages);
+  const documentId = secondTurn ? extractDocumentId(messages) : '';
+  if (secondTurn && !documentId) {
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'could not extract document_id from search tool result' } }));
     return;
   }
 
@@ -91,7 +111,8 @@ async function handleChatCompletions(req, res) {
     Connection: 'keep-alive',
   });
 
-  if (!hasToolResult(messages)) {
+  if (firstTurn) {
+    await sleep(600);
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-1',
       object: 'chat.completion.chunk',
@@ -127,13 +148,8 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
-  if (!hasCallRead(messages)) {
-    const documentId = extractDocumentId(messages);
-    if (!documentId) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'could not extract document_id from search tool result' } }));
-      return;
-    }
+  if (secondTurn) {
+    await sleep(500);
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-2',
       object: 'chat.completion.chunk',
@@ -169,9 +185,10 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
+  await sleep(400);
   const pieces = ['Quicksort ', 'chooses ', 'a pivot.'];
   for (let i = 0; i < pieces.length; i += 1) {
-    if (i > 0) await sleep(150);
+    if (i > 0) await sleep(250);
     const delta = i === 0 ? { role: 'assistant', content: pieces[i] } : { content: pieces[i] };
     writeSseChunk(res, {
       id: 'chatcmpl-e2e-3',
@@ -181,7 +198,7 @@ async function handleChatCompletions(req, res) {
       choices: [{ index: 0, delta, finish_reason: null }],
     });
   }
-  await sleep(50);
+  await sleep(200);
   writeSseChunk(res, {
     id: 'chatcmpl-e2e-3',
     object: 'chat.completion.chunk',

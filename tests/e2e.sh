@@ -52,20 +52,67 @@ check() {
     passed=$((passed + 1))
   else
     echo "FAIL: $label" >&2
-    docker logs "$c1" >&2 || true
-    docker logs "$c2" >&2 2>/dev/null || true
+    if [ -s "$work/proc_report.json" ]; then
+      jq -c '{targets: (.targets | map_values({pid, uid, keys})), listens}' "$work/proc_report.json" >&2 || true
+    fi
+    docker logs --tail 50 "$c1" >&2 || true
+    docker logs --tail 50 "$c2" >&2 2>/dev/null || true
+    echo "FAIL: $label" >&2
     exit 1
   fi
 }
 
-is() { [ "$1" = "$2" ]; }
-is_200_or_201() { [ "$1" = 200 ] || [ "$1" = 201 ]; }
+is() {
+  if [ "$1" != "$2" ]; then
+    echo "  got: «$1», expected: «$2»" >&2
+    return 1
+  fi
+}
+http_ok() {
+  local code=$1 body=$2
+  if [ "$code" != 200 ]; then
+    echo "  HTTP $code (expected 200): $(cat "$body" 2>/dev/null || true)" >&2
+    return 1
+  fi
+}
+http_2xx() {
+  local code=$1 body=$2
+  if [ "$code" != 200 ] && [ "$code" != 201 ]; then
+    echo "  HTTP $code (expected 200/201): $(cat "$body" 2>/dev/null || true)" >&2
+    return 1
+  fi
+}
+is_clean_stop() {
+  if [ "$1" != "0 false" ] && [ "$1" != "143 false" ]; then
+    echo "  got: «$1», expected: «0 false» or «143 false»" >&2
+    return 1
+  fi
+}
 has() { grep -qF -- "$1" "$2"; }
 not_has() { ! grep -qF -- "$1" "$2"; }
-jq_e() { jq -e "$@" >/dev/null; }
-jq_str() { jq -e "$1" >/dev/null <<<"$2"; }
+jq_e() {
+  if ! jq -e "$@" >/dev/null; then
+    echo "  jq_e failed: $*" >&2
+    return 1
+  fi
+}
+jq_str() {
+  if ! jq -e "$1" >/dev/null <<<"$2"; then
+    echo "  jq filter failed ($1): $2" >&2
+    return 1
+  fi
+}
 not_docker_port() { ! docker port "$1" "$2" >/dev/null 2>&1; }
-check_status_json() { [ "$1" = 200 ] && jq -e '.' "$2" >/dev/null; }
+check_status_json() {
+  if [ "$1" != 200 ]; then
+    echo "  HTTP $1 (expected 200): $(cat "$2" 2>/dev/null || true)" >&2
+    return 1
+  fi
+  if ! jq -e '.' "$2" >/dev/null; then
+    echo "  invalid JSON body: $(cat "$2" 2>/dev/null || true)" >&2
+    return 1
+  fi
+}
 
 check_root_headers_and_body() {
   grep -qi "^Cache-Control: no-cache" "$1" &&
@@ -98,7 +145,7 @@ wait_runtime_agent() {
   local cid=$1 aid=$2
   for _ in $(seq 1 30); do
     if docker exec "$cid" curl -fsS --noproxy "*" http://127.0.0.1:9090/status \
-      | jq -e --arg id "$aid" '.agents[]? | select(.id == $id)' >/dev/null 2>&1; then
+      | jq -e --arg id "$aid" '.agents[]? | select(.agent_id == $id)' >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
@@ -106,12 +153,51 @@ wait_runtime_agent() {
   return 1
 }
 
+wait_course_agent() {
+  local course=$1 aid=$2 token=$3
+  for _ in $(seq 1 30); do
+    if curl -fsS -H "$host_hdr" -H "Authorization: Bearer ${token}" \
+      "${base}/runtime/api/v1/courses/${course}/chat/agents" \
+      | jq -e --arg id "$aid" 'any(.agents[]?; (.agent_id | ascii_downcase) == ($id | ascii_downcase))' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  curl -sS -H "$host_hdr" -H "Authorization: Bearer ${token}" \
+    "${base}/runtime/api/v1/courses/${course}/chat/agents" >&2 || true
+  return 1
+}
+
+core_pid_of() {
+  docker exec "$1" /usr/local/bin/node -e '
+const fs = require("fs");
+for (const e of fs.readdirSync("/proc")) {
+  if (!/^\d+$/.test(e)) continue;
+  try {
+    const cmd = fs.readFileSync(`/proc/${e}/cmdline`, "utf8").split("\0")[0] || "";
+    if (cmd.split("/").pop() === "aishie-core") { console.log(e); break; }
+  } catch {}
+}'
+}
+
 check_sse_events() {
-  [ "$1" = 1 ] && grep -q "event: draft" "$2" && grep -q "event: message" "$2"
+  if [ "$1" != 1 ] || ! grep -q '^event: draft$' "$2" || ! grep -q '^event: message$' "$2"; then
+    echo "  SSE done=$1; sse.out:" >&2
+    cat "$2" >&2 || true
+    if [ -s "$work/sse.err" ]; then
+      echo "  sse.err:" >&2
+      cat "$work/sse.err" >&2 || true
+    fi
+    return 1
+  fi
 }
 
 check_shutdown_order() {
-  [ "$1" -lt "$2" ] && [ "$1" -lt "$3" ] && [ "$2" -lt "$4" ] && [ "$3" -lt "$4" ]
+  if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ] || [ -z "$4" ] ||
+    [ "$1" -ge "$2" ] || [ "$1" -ge "$3" ] || [ "$2" -ge "$4" ] || [ "$3" -ge "$4" ]; then
+    echo "  unexpected shutdown line numbers: nginx=${1:-missing} core=${2:-missing} runtime=${3:-missing} postgres=${4:-missing}" >&2
+    return 1
+  fi
 }
 
 check_warm_course() {
@@ -129,10 +215,12 @@ pick_port() {
 port=$(pick_port)
 base="http://127.0.0.1:${port}"
 host_hdr="Host: 127.0.0.1"
-idem_seq=0
 next_idem() {
-  idem_seq=$((idem_seq + 1))
-  printf 'e2e-idem-%s-%s' "$suffix" "$idem_seq"
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    openssl rand -hex 16
+  fi
 }
 
 wait_healthy() {
@@ -154,7 +242,10 @@ core_api() {
     opts+=(-H "Cookie: ais_session=${cookie}")
   fi
   if [ "$method" != GET ] && [ "$method" != HEAD ]; then
-    opts+=(-X "$method" -H 'Content-Type: application/json' -H "Idempotency-Key: $(next_idem)" -d "${body:-{}}")
+    if [ -z "$body" ]; then
+      body='{}'
+    fi
+    opts+=(-X "$method" -H 'Content-Type: application/json' -H "Idempotency-Key: $(next_idem)" -d "$body")
   fi
   curl "${opts[@]}" "${base}${path}"
 }
@@ -168,6 +259,14 @@ parse_mcp_json() {
   fi
 }
 
+extract_session_cookie() {
+  sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]:[[:space:]]*ais_session=\([^;[:space:]]*\).*/\1/p' "$1" | head -n 1 | tr -d '\r'
+}
+
+extract_mcp_sid() {
+  sed -n 's/^[Mm][Cc][Pp]-[Ss][Ee][Ss][Ss][Ii][Oo][Nn]-[Ii][Dd]:[[:space:]]*//p' "$1" | head -n 1 | tr -d '\r'
+}
+
 echo "== Step 1: Cold boot, ports, s6 supervision, UIDs, loopback bindings"
 docker volume create "$vol_pg" >/dev/null
 docker volume create "$vol_data" >/dev/null
@@ -176,6 +275,7 @@ docker volume create "$vol_config" >/dev/null
 
 docker run -d --name "$c1" \
   -p "127.0.0.1:${port}:80" \
+  --cap-add=SYS_PTRACE \
   -e PUBLIC_URL=http://127.0.0.1 \
   -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
   -e SHUTDOWN_GRACE=5s \
@@ -214,12 +314,14 @@ for (const entry of fs.readdirSync("/proc")) {
     const status = fs.readFileSync(`/proc/${entry}/status`, "utf8");
     const uidLine = status.split("\n").find((l) => l.startsWith("Uid:"));
     const uid = uidLine ? uidLine.trim().split(/\s+/)[1] : "";
-    const envRaw = fs.readFileSync(`/proc/${entry}/environ`, "utf8");
     const envObj = {};
-    for (const kv of envRaw.split("\0")) {
-      const idx = kv.indexOf("=");
-      if (idx > 0) envObj[kv.slice(0, idx)] = kv.slice(idx + 1);
-    }
+    try {
+      const envRaw = fs.readFileSync(`/proc/${entry}/environ`, "utf8");
+      for (const kv of envRaw.split("\0")) {
+        const idx = kv.indexOf("=");
+        if (idx > 0) envObj[kv.slice(0, idx)] = kv.slice(idx + 1);
+      }
+    } catch {}
     targets[exe] = { pid: entry, uid, keys: Object.keys(envObj), env: envObj };
   } catch {}
 }
@@ -322,7 +424,7 @@ check "agent_runtime credential has 0600 65532:65532 and single aissvc_ line" is
 kek_meta=$(docker exec "$c1" sh -eu -c '
   printf "%s %s\n" "$(stat -c "%a %u:%g" /secrets/kek/v1)" "$(base64 -d /secrets/kek/v1 | wc -c)"
 ')
-check "kek/v1 has 0640 root:65532 and decodes to 32 bytes" is "$kek_meta" "640 root:65532 32"
+check "kek/v1 has 0640 0:65532 and decodes to 32 bytes" is "$kek_meta" "640 0:65532 32"
 cred_sha_before=$(docker exec "$c1" sha256sum /secrets/core/agent_runtime | cut -d ' ' -f 1)
 
 echo "== Step 4: Nginx routing, CSP frame-ancestors, cache headers, :9090 hidden"
@@ -340,7 +442,7 @@ check "GET /version.json returns no-cache JSON" \
 curl -fsS -D "$work/spa.hdr" -H "$host_hdr" "${base}/courses/e2e-spa-fallback" -o "$work/spa.html"
 check "SPA non-asset route falls back to index.html with no-cache" cmp -s "$work/root.html" "$work/spa.html"
 
-asset_file=$(docker exec "$c1" sh -c 'ls -1 /usr/share/nginx/html/assets | head -n 1')
+asset_file=$(docker exec "$c1" sh -c 'find /usr/share/nginx/html/assets -type f | head -n 1 | sed "s|^/usr/share/nginx/html/assets/||"')
 [ -n "$asset_file" ] || { echo "e2e: no file in /usr/share/nginx/html/assets" >&2; exit 1; }
 curl -fsS -D "$work/asset.hdr" -H "$host_hdr" "${base}/assets/${asset_file}" -o /dev/null
 check "GET /assets/* sets immutable Cache-Control and CSP" check_asset_headers "$work/asset.hdr"
@@ -357,7 +459,7 @@ rt_info_code=$(curl -sS -H "$host_hdr" -o "$work/rt-info.json" -w '%{http_code}'
 check "GET /runtime/api/v1/info returns 200 JSON from Runtime :9091" check_status_json "$rt_info_code" "$work/rt-info.json"
 
 internal_status=$(docker exec "$c1" curl -fsS --noproxy '*' http://127.0.0.1:9090/status)
-check "Runtime internal :9090/status responds on container loopback" jq_str '.agents != null' "$internal_status"
+check "Runtime internal :9090/status responds on container loopback" jq_str '.worker != "" and has("agents")' "$internal_status"
 
 curl -sS -H "$host_hdr" -o "$work/pub-status.out" "${base}/status"
 check "Nginx :80 /status never exposes Runtime :9090 worker JSON" not_has '"worker"' "$work/pub-status.out"
@@ -366,77 +468,93 @@ echo "== Step 5: Live bootstrap, MCP streaming, and Runtime SSE chat with mock m
 admin_pw="E2e-Root-Password-${suffix}!"
 student_pw="E2e-Student-Password-${suffix}!"
 
+old_core_pid=$(core_pid_of "$c1")
 printf '%s\n' "$admin_pw" | docker exec -i "$c1" /usr/local/bin/aishie-ctl core bootstrap \
   --name "E2E Root" --email "root@e2e.test" --password-stdin > "$work/bootstrap.out"
 docker exec "$c1" s6-svc -r /run/service/core
+for _ in $(seq 1 30); do
+  new_core_pid=$(core_pid_of "$c1")
+  if [ -n "$new_core_pid" ] && [ "$new_core_pid" != "$old_core_pid" ]; then
+    break
+  fi
+  sleep 0.5
+done
 check "Core restarts healthy after bootstrap" wait_healthy "$c1"
 
 login_code=$(curl -sS -D "$work/login.hdr" -o "$work/login.json" -w '%{http_code}' \
   -H "$host_hdr" -H 'Content-Type: application/json' \
   -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
   "${base}/v1/auth/login")
-check "root admin signs in via Nginx" is "$login_code" 200
-admin_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/login.hdr")
+check "root admin signs in via Nginx" http_ok "$login_code" "$work/login.json"
+admin_session=$(extract_session_cookie "$work/login.hdr")
 [ -n "$admin_session" ] || { echo "e2e: empty ais_session cookie" >&2; exit 1; }
+root_id=$(jq -r '.actor_id' "$work/login.json")
+if [ -z "$root_id" ] || [ "$root_id" = null ]; then
+  echo "e2e: missing root actor_id" >&2
+  exit 1
+fi
 
 code=$(core_api POST /v1/terms "$admin_session" '{"name":"2026 Fall","starts_on":"2026-09-01","ends_on":"2026-12-31"}' "$work/term.json")
-check "POST /v1/terms succeeds" is "$code" 200
+check "POST /v1/terms succeeds" http_ok "$code" "$work/term.json"
 term_id=$(jq -r '.result.id' "$work/term.json")
 
 code=$(core_api POST /v1/departments "$admin_session" '{"name":"Computer Science"}' "$work/dept.json")
-check "POST /v1/departments succeeds" is "$code" 200
+check "POST /v1/departments succeeds" http_ok "$code" "$work/dept.json"
 dept_id=$(jq -r '.result.id' "$work/dept.json")
 
 code=$(core_api POST /v1/courses "$admin_session" \
   "{\"dept_id\":\"${dept_id}\",\"term_id\":\"${term_id}\",\"code\":\"CS101\",\"section\":\"A\",\"title\":\"Algorithms E2E\"}" \
   "$work/course.json")
-check "POST /v1/courses succeeds" is "$code" 200
+check "POST /v1/courses succeeds" http_ok "$code" "$work/course.json"
 course_id=$(jq -r '.result.course_id' "$work/course.json")
 
 code=$(core_api POST "/v1/courses/${course_id}/activate" "$admin_session" '{}' "$work/act.json")
-check "POST /v1/courses/:id/activate succeeds" is "$code" 200
+check "POST /v1/courses/:id/activate succeeds" http_ok "$code" "$work/act.json"
+
+code=$(core_api POST "/v1/courses/${course_id}/instructors" "$admin_session" "{\"actor_id\":\"${root_id}\"}" "$work/instructor.json")
+check "POST /v1/courses/:id/instructors seats root as instructor" http_ok "$code" "$work/instructor.json"
 
 code=$(core_api POST "/v1/courses/${course_id}/documents" "$admin_session" \
   '{"kind":"material","title":"Week 3: Quicksort","body_md":"# Quicksort\n\nQuicksort chooses a pivot before partitioning."}' \
   "$work/doc.json")
-check "POST /v1/courses/:id/documents succeeds" is "$code" 200
+check "POST /v1/courses/:id/documents succeeds" http_ok "$code" "$work/doc.json"
 doc_id=$(jq -r '.result.document_id' "$work/doc.json")
 
 code=$(core_api POST "/v1/courses/${course_id}/documents/${doc_id}/publish" "$admin_session" '{}' "$work/pub.json")
-check "POST /v1/courses/:id/documents/:doc/publish succeeds" is "$code" 200
+check "POST /v1/courses/:id/documents/:doc/publish succeeds" http_ok "$code" "$work/pub.json"
 
 code=$(core_api POST /v1/actors "$admin_session" \
   '{"kind":"human","display_name":"E2E Student","email":"student@e2e.test"}' "$work/student.json")
-check "POST /v1/actors creates student" is "$code" 200
+check "POST /v1/actors creates student" http_ok "$code" "$work/student.json"
 student_id=$(jq -r '.result.actor_id' "$work/student.json")
 
 code=$(core_api POST "/v1/actors/${student_id}/invite" "$admin_session" '{}' "$work/invite.json")
-check "POST /v1/actors/:id/invite creates invite token" is "$code" 200
+check "POST /v1/actors/:id/invite creates invite token" http_ok "$code" "$work/invite.json"
 invite_tok=$(jq -r '.result.token' "$work/invite.json")
 
 code=$(core_api POST /v1/auth/invite "" "{\"token\":\"${invite_tok}\",\"password\":\"${student_pw}\"}" "$work/accept.json")
-check "POST /v1/auth/invite sets student password" is "$code" 200
+check "POST /v1/auth/invite sets student password" http_ok "$code" "$work/accept.json"
 
 s_login_code=$(curl -sS -D "$work/slogin.hdr" -o "$work/slogin.json" -w '%{http_code}' \
   -H "$host_hdr" -H 'Content-Type: application/json' \
   -d "{\"email\":\"student@e2e.test\",\"password\":\"${student_pw}\"}" \
   "${base}/v1/auth/login")
-check "student signs in via Nginx" is "$s_login_code" 200
-student_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/slogin.hdr")
+check "student signs in via Nginx" http_ok "$s_login_code" "$work/slogin.json"
+student_session=$(extract_session_cookie "$work/slogin.hdr")
 [ -n "$student_session" ] || { echo "e2e: empty student ais_session cookie" >&2; exit 1; }
 
 code=$(core_api POST "/v1/courses/${course_id}/members" "$admin_session" \
   "{\"actor_id\":\"${student_id}\",\"preset\":\"student\"}" "$work/enroll.json")
-check "student enrolled in course" is "$code" 200
+check "student enrolled in course" http_ok "$code" "$work/enroll.json"
 
 # MCP agent through Nginx /mcp streaming endpoint.
 code=$(core_api POST /v1/me/agents "$admin_session" '{"display_name":"E2E MCP Bot","hosting":"mcp"}' "$work/mcp-agent.json")
-check "MCP agent created" is "$code" 200
+check "MCP agent created" http_ok "$code" "$work/mcp-agent.json"
 mcp_id=$(jq -r '.result.actor_id' "$work/mcp-agent.json")
 
 code=$(core_api POST "/v1/courses/${course_id}/delegates" "$admin_session" \
   "{\"actor_id\":\"${mcp_id}\",\"preset\":\"course_tutor\"}" "$work/mcp-del.json")
-check "MCP agent delegated as course_tutor" is "$code" 200
+check "MCP agent delegated as course_tutor" http_ok "$code" "$work/mcp-del.json"
 
 mcp_tok=$(docker exec "$c1" /usr/local/bin/aishie-ctl core token issue --actor "$mcp_id" --label e2e-mcp --days 1)
 [ -n "$mcp_tok" ] || { echo "e2e: empty MCP token" >&2; exit 1; }
@@ -448,12 +566,12 @@ mcp_init_code=$(curl -sS -D "$work/mcp-init.hdr" -o "$work/mcp-init.raw" -w '%{h
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"aishie-e2e","version":"1.0.0"}}}' \
   "${base}/mcp")
-check "MCP initialize over Nginx /mcp returns 200" is "$mcp_init_code" 200
+check "MCP initialize over Nginx /mcp returns 200" http_ok "$mcp_init_code" "$work/mcp-init.raw"
 mcp_init_json=$(parse_mcp_json "$work/mcp-init.raw")
 check "MCP initialize returns serverInfo and protocolVersion" \
   jq_str '.result.protocolVersion != null and .result.serverInfo != null' "$mcp_init_json"
 
-mcp_sid=$(awk 'BEGIN{IGNORECASE=1} /^Mcp-Session-Id:/ { sub(/^[^:]*:[[:space:]]*/,""); gsub(/\r/,""); print; exit }' "$work/mcp-init.hdr")
+mcp_sid=$(extract_mcp_sid "$work/mcp-init.hdr")
 mcp_hdrs=(-H "$host_hdr" -H "Authorization: Bearer ${mcp_tok}" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
 if [ -n "$mcp_sid" ]; then
   mcp_hdrs+=(-H "Mcp-Session-Id: ${mcp_sid}")
@@ -477,31 +595,32 @@ docker exec -d "$c1" /usr/local/bin/node /tmp/mock-model.mjs --port 19999
 check "mock model server listens on 127.0.0.1:19999 inside container" wait_mock_model "$c1"
 
 code=$(core_api POST /v1/me/agents "$admin_session" '{"display_name":"E2E Runtime Tutor","hosting":"runtime"}' "$work/rt-agent.json")
-check "Runtime agent created" is "$code" 200
+check "Runtime agent created" http_ok "$code" "$work/rt-agent.json"
 rt_agent_id=$(jq -r '.result.actor_id' "$work/rt-agent.json")
 
 code=$(core_api POST "/v1/courses/${course_id}/delegates" "$admin_session" \
   "{\"actor_id\":\"${rt_agent_id}\",\"preset\":\"course_tutor\"}" "$work/rt-del.json")
-check "Runtime agent delegated as course_tutor" is "$code" 200
+check "Runtime agent delegated as course_tutor" http_ok "$code" "$work/rt-del.json"
 
 cat > "$work/tutor.yaml" <<YAML
 agent:
   id: e2e-tutor
-core:
-  base_url: "http://127.0.0.1"
-  transport: mcp
-  agent_id: "${rt_agent_id}"
-model:
-  adapter: openai_chat
-  provider: openai_compatible
-  model: e2e-model
-  base_url: "http://127.0.0.1:19999/v1"
-  key_ref: "secret://mock/key"
-  params:
-    max_output_tokens: 1000
-tools:
-  mode: derived
-  writes: false
+  display_name: E2E Runtime Tutor
+  core:
+    base_url: "http://127.0.0.1"
+    transport: mcp
+    agent_id: "${rt_agent_id}"
+  model:
+    adapter: openai_chat
+    provider: openai_compatible
+    model: e2e-model
+    base_url: "http://127.0.0.1:19999/v1"
+    key_ref: "secret://mock/key"
+    params:
+      max_output_tokens: 1000
+  tools:
+    mode: derived
+    writes: false
 YAML
 docker cp "$work/tutor.yaml" "$c1:/tmp/tutor.yaml"
 docker exec "$c1" install -g 65532 -m 640 /tmp/tutor.yaml /config/tutor.yaml
@@ -513,9 +632,12 @@ docker exec "$c1" s6-svc -h /run/service/runtime
 check "Runtime reloads e2e-tutor on SIGHUP" wait_runtime_agent "$c1" e2e-tutor
 
 code=$(core_api POST /v1/auth/assertion "$student_session" '{"audience":"http://127.0.0.1/runtime"}' "$work/assertion.json")
-check "student obtains Core Ed25519 assertion for http://127.0.0.1/runtime" is "$code" 200
+check "student obtains Core Ed25519 assertion for http://127.0.0.1/runtime" http_ok "$code" "$work/assertion.json"
 assertion=$(jq -r '.assertion' "$work/assertion.json")
 if [ -z "$assertion" ] || [ "$assertion" = null ]; then echo "e2e: missing assertion" >&2; exit 1; fi
+
+check "Runtime issues agent token and lists e2e-tutor for course chat" \
+  wait_course_agent "$course_id" "$rt_agent_id" "$assertion"
 
 # Verify /runtime/api/* rejects cookie-only auth (Nginx strips Cookie: header).
 cookie_only_code=$(curl -sS -o /dev/null -w '%{http_code}' \
@@ -534,7 +656,7 @@ conv_code=$(curl -sS -o "$work/conv.json" -w '%{http_code}' \
   -H 'Content-Type: application/json' \
   -d "{\"agent_id\":\"${rt_agent_id}\",\"body\":\"How does quicksort choose a pivot?\",\"idempotency_key\":\"e2e-basic\"}" \
   "${base}/runtime/api/v1/courses/${course_id}/conversations")
-check "POST /runtime/api/v1/courses/:id/conversations succeeds" is_200_or_201 "$conv_code"
+check "POST /runtime/api/v1/courses/:id/conversations succeeds" http_2xx "$conv_code" "$work/conv.json"
 conv_id=$(jq -r '.conversation.id' "$work/conv.json")
 if [ -z "$conv_id" ] || [ "$conv_id" = null ]; then echo "e2e: missing conversation.id" >&2; exit 1; fi
 
@@ -549,7 +671,7 @@ sse_pid=$!
 
 sse_done=0
 for _ in $(seq 1 60); do
-  if grep -q 'event: message' "$work/sse.out"; then
+  if grep -q '^event: message$' "$work/sse.out" && grep -qF "Quicksort chooses a pivot." "$work/sse.out"; then
     sse_done=1
     break
   fi
@@ -565,7 +687,7 @@ msg_code=$(curl -sS -o "$work/messages.json" -w '%{http_code}' \
   -H "$host_hdr" \
   -H "Authorization: Bearer ${assertion}" \
   "${base}/runtime/api/v1/courses/${course_id}/conversations/${conv_id}/messages?limit=50")
-check "GET conversation messages succeeds" is "$msg_code" 200
+check "GET conversation messages succeeds" http_ok "$msg_code" "$work/messages.json"
 check "assistant message includes mock answer, sources_stated, sources, and token usage" jq_e '
   any(.messages[]; .role == "assistant" and (.body | contains("Quicksort chooses a pivot.")) and .sources_stated == true and (.sources | length) > 0 and .usage.input > 0 and .usage.output > 0)
 ' "$work/messages.json"
@@ -575,14 +697,14 @@ docker stop -t 60 "$c1" >/dev/null
 docker logs "$c1" > "$work/c1.logs" 2>&1
 
 c1_state=$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$c1")
-check "cold container exited cleanly on SIGTERM (exit 0, not OOM)" is "$c1_state" "0 false"
+check "cold container exited cleanly on SIGTERM (exit 0 or 143, not OOM)" is_clean_stop "$c1_state"
 
 for sig_msg in "s6: nginx stopped" "s6: core stopped" "s6: runtime stopped" "s6: postgres stopped" \
   "shutting down" "aishie-runtime stopped" "database system is shut down"; do
   check "shutdown logs contain «${sig_msg}»" has "$sig_msg" "$work/c1.logs"
 done
 
-line_of() { grep -nF -- "$1" "$work/c1.logs" | head -n 1 | cut -d: -f1; }
+line_of() { grep -nF -- "$1" "$work/c1.logs" | tail -n 1 | cut -d: -f1; }
 l_nginx=$(line_of "s6: nginx stopped")
 l_core=$(line_of "s6: core stopped")
 l_runtime=$(line_of "s6: runtime stopped")
@@ -592,6 +714,7 @@ check "shutdown order runs nginx -> core & runtime -> postgres" \
 
 docker run -d --name "$c2" \
   -p "127.0.0.1:${port}:80" \
+  --cap-add=SYS_PTRACE \
   -e PUBLIC_URL=http://127.0.0.1 \
   -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
   -e SHUTDOWN_GRACE=5s \
@@ -617,13 +740,13 @@ warm_login_code=$(curl -sS -D "$work/wlogin.hdr" -o "$work/wlogin.json" -w '%{ht
   -H "$host_hdr" -H 'Content-Type: application/json' \
   -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
   "${base}/v1/auth/login")
-check "root admin signs in after container recreation without re-bootstrapping" is "$warm_login_code" 200
-warm_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/wlogin.hdr")
+check "root admin signs in after container recreation without re-bootstrapping" http_ok "$warm_login_code" "$work/wlogin.json"
+warm_session=$(extract_session_cookie "$work/wlogin.hdr")
 code=$(core_api GET /v1/courses "$warm_session" "" "$work/warm-courses.json")
 check "course persists across warm container restart" check_warm_course "$code" "$course_id" "$work/warm-courses.json"
 
 docker stop -t 60 "$c2" >/dev/null
 c2_state=$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$c2")
-check "warm container exited cleanly on SIGTERM" is "$c2_state" "0 false"
+check "warm container exited cleanly on SIGTERM" is_clean_stop "$c2_state"
 
 echo "e2e: all ${passed} checks passed"

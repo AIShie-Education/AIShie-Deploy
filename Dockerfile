@@ -41,7 +41,9 @@ RUN case "${TARGETARCH}" in \
       curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/${file}.sha256" -o "${tmp}/${file}.sha256"; \
       (cd "${tmp}" && sha256sum -c "${file}.sha256"); \
       tar -C / -Jxpf "${tmp}/${file}"; \
-    done
+    done \
+ && ln -sf /command/s6-svc /usr/local/bin/s6-svc \
+ && ln -sf /command/s6-setuidgid /usr/local/bin/s6-setuidgid
 
 RUN if ! getent group 65532 >/dev/null 2>&1; then \
       groupadd --system --gid 65532 aishie; \
@@ -95,7 +97,8 @@ RUN chmod 0755 \
  && test -f /usr/share/nginx/html/index.html \
  && test -f /usr/share/nginx/html/version.json
 
-ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0 \
+ENV PATH="/command:/usr/lib/postgresql/18/bin:${PATH}" \
+    S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0 \
     S6_SERVICES_GRACETIME=55000 \
     S6_KILL_GRACETIME=5000 \
     S6_BEHAVIOUR_IF_STAGE2_FAILS=2 \
