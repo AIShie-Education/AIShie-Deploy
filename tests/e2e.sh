@@ -157,14 +157,14 @@ wait_course_agent() {
   local course=$1 aid=$2 token=$3
   for _ in $(seq 1 30); do
     if curl -fsS -H "$host_hdr" -H "Authorization: Bearer ${token}" \
-      "${base}/runtime/api/v1/courses/${course}/agents" \
+      "${base}/runtime/api/v1/courses/${course}/chat/agents" \
       | jq -e --arg id "$aid" 'any(.agents[]?; (.agent_id | ascii_downcase) == ($id | ascii_downcase))' >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
   done
   curl -sS -H "$host_hdr" -H "Authorization: Bearer ${token}" \
-    "${base}/runtime/api/v1/courses/${course}/agents" >&2 || true
+    "${base}/runtime/api/v1/courses/${course}/chat/agents" >&2 || true
   return 1
 }
 
