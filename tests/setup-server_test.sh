@@ -306,7 +306,7 @@ if NOT_ROOT=1000 setup_server test.aishie.app edge; then fail "ran as non-root";
 
 # Legacy 0.3.x five-container upgrade: adds TENANT_IMAGE, backs up DBs, retires legacy containers.
 setup legacy-upgrade
-mkdir -p "$AISHIE_ETC/runtime/secrets/core" "$AISHIE_ETC/runtime/secrets/kek" "$AISHIE_ETC/runtime/agents" "$FAKE/legacy"
+mkdir -p "$AISHIE_ETC/runtime/secrets/core" "$AISHIE_ETC/runtime/secrets/kek" "$AISHIE_ETC/runtime/agents" "$AISHIE_STATE" "$FAKE/legacy"
 cat > "$AISHIE_ETC/aishie.env" <<EOF
 HOST=test.aishie.app
 ENVIRONMENT=edge
