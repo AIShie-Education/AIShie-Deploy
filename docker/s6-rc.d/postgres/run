@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+# shellcheck disable=SC1091
+. /run/aishie/postgres.env
+
+pgdata=${PGDATA:-/var/lib/postgresql/18/docker}
+parent_pid=$$
+(
+  while kill -0 "$parent_pid" 2>/dev/null; do
+    if pg_isready -q -h 127.0.0.1 -p 5432 -U "${POSTGRES_USER:-postgres}" -d postgres >/dev/null 2>&1; then
+      printf '\n' >&3
+      exit 0
+    fi
+    sleep 0.2
+  done
+) &
+
+exec 3>&-
+exec s6-setuidgid postgres postgres -D "$pgdata" -c listen_addresses=127.0.0.1 2>&1

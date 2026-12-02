@@ -21,33 +21,31 @@
 	import front-proxy/site.caddy
 
 	# AIshie Core: the API, the MCP endpoint and the health check. Not
-	# compressed: the MCP endpoint streams. And the documents an MCP client
+	# buffered: the MCP endpoint streams. And the documents an MCP client
 	# looks for before it signs in with OAuth: Core answers its metadata for
 	# /mcp and a JSON 404 for the rest, where the web would answer its page
 	# with 200 and a client would take that for an authorization server.
 	#
 	# Each proxy below gives X-Forwarded-For as the one address Caddy takes
 	# the client to be ({client_ip}): the connection's, or, from the front
-	# proxy, the visitor's it names. Core and the runtime believe Caddy
-	# alone, and take the last address there: by default Caddy would append
-	# the front proxy's own after the visitor's.
+	# proxy, the visitor's it names. Inside the tenant container, Nginx passes
+	# $http_x_forwarded_for through to Core and Runtime, which trust 127.0.0.1/32.
 	@core path /v1/* /mcp /mcp/* /healthz /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /.well-known/oauth-authorization-server/* /.well-known/openid-configuration
 	handle @core {
-		reverse_proxy core:8080 {
+		reverse_proxy tenant:80 {
 			header_up X-Forwarded-For {client_ip}
 			# MCP must reach the client as written, never held back in a buffer.
 			flush_interval -1
 		}
 	}
 
-	# The runtime's API for the front end, on its API_ADDR (9091), and only
-	# it: its /healthz, /metrics and /status on 9090 are never proxied. The
-	# API takes bearer tokens alone, Core's assertions, so the browser's
-	# cookies for this site (Core's session) are not passed on. A 502 here
-	# is a runtime that is not running (README.md, The runtime's API).
+	# The runtime's API for the front end, routed inside tenant:80 to 127.0.0.1:9091:
+	# its /healthz, /metrics and /status on 9090 are never proxied. The API takes
+	# bearer tokens alone, Core's assertions, so the browser's cookies for this
+	# site are stripped both by Caddy here and by Nginx inside the tenant container.
 	handle /runtime/api/* {
 		request_header -Cookie
-		reverse_proxy runtime:9091 {
+		reverse_proxy tenant:80 {
 			header_up X-Forwarded-For {client_ip}
 			# The runtime owns conversation SSE: drafts and messages reach the
 			# browser as they are written, never held back in a buffer.
@@ -55,10 +53,10 @@
 		}
 	}
 
-	# Everything else is the web front end, which sets its own caching and
-	# compression, and answers every path that is not a file with the app.
+	# Everything else is the web front end served by Nginx inside tenant:80,
+	# which sets its own caching, CSP frame-ancestors, and SPA fallback.
 	handle {
-		reverse_proxy web:8080 {
+		reverse_proxy tenant:80 {
 			header_up X-Forwarded-For {client_ip}
 		}
 	}

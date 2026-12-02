@@ -1,0 +1,114 @@
+#!/bin/sh
+# Run Core or Runtime CLI commands inside the single-tenant container using an
+# isolated environment loaded exclusively from /run/aishie/<service>.env.
+set -eu
+
+CORE_BIN=/usr/local/bin/aishie-core
+RUNTIME_BIN=/usr/local/bin/aishie-agent-runtime
+WEB_VERSION_JSON=/usr/share/nginx/html/version.json
+INIT_ENV_SCRIPT=/etc/aishie/s6/init-env.sh
+RUN_DIR=/run/aishie
+APP_UID=65532
+
+usage() {
+  cat >&2 <<'EOF'
+usage: aishie-ctl version
+       aishie-ctl core ARGS...
+       aishie-ctl runtime ARGS...
+EOF
+  exit 2
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+}
+
+print_version() {
+  core_line=$("$CORE_BIN" version 2>/dev/null || true)
+  core_ver=${core_line%% (*}
+  core_ver=${core_ver##* }
+  core_commit=$(printf '%s\n' "$core_line" | sed -n 's/^[^(]*(\([^,]*\),.*/\1/p')
+
+  rt_line=$("$RUNTIME_BIN" version 2>/dev/null || true)
+  rt_ver=${rt_line%% (*}
+  rt_ver=${rt_ver##* }
+  rt_commit=$(printf '%s\n' "$rt_line" | sed -n 's/^[^(]*(\([^,]*\),.*/\1/p')
+
+  web_ver=""
+  web_commit=""
+  if [ -r "$WEB_VERSION_JSON" ]; then
+    web_compact=$(tr -d ' \t\r\n' < "$WEB_VERSION_JSON")
+    web_ver=$(printf '%s' "$web_compact" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+    web_commit=$(printf '%s' "$web_compact" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')
+  fi
+
+  printf '{"core":{"version":"%s","commit":"%s"},"runtime":{"version":"%s","commit":"%s"},"web":{"version":"%s","commit":"%s"}}\n' \
+    "$(json_escape "$core_ver")" "$(json_escape "$core_commit")" \
+    "$(json_escape "$rt_ver")" "$(json_escape "$rt_commit")" \
+    "$(json_escape "$web_ver")" "$(json_escape "$web_commit")"
+}
+
+cmd=${1:-}
+case $cmd in
+  version)
+    [ $# -eq 1 ] || usage
+    print_version
+    exit 0
+    ;;
+  core | runtime)
+    svc=$cmd
+    shift
+    [ $# -gt 0 ] || usage
+    ;;
+  *)
+    usage
+    ;;
+esac
+
+if [ -z "${__AISHIE_CTL_CLEAN:-}" ]; then
+  if [ ! -f "$RUN_DIR/$svc.env" ] && [ "$(id -u)" = 0 ] && [ -x "$INIT_ENV_SCRIPT" ]; then
+    "$INIT_ENV_SCRIPT" --env-only
+  fi
+  [ -r "$RUN_DIR/$svc.env" ] || {
+    echo "aishie-ctl: $RUN_DIR/$svc.env is missing or unreadable" >&2
+    exit 1
+  }
+  exec env -i \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    HOME=/nonexistent \
+    LANG=C.UTF-8 \
+    __AISHIE_CTL_CLEAN=1 \
+    "$0" "$svc" "$@"
+fi
+
+unset __AISHIE_CTL_CLEAN
+env_file="$RUN_DIR/$svc.env"
+[ -r "$env_file" ] || {
+  echo "aishie-ctl: $env_file is missing or unreadable" >&2
+  exit 1
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in
+    '' | \#*) continue ;;
+    *=*)
+      key=${line%%=*}
+      val=${line#*=}
+      case $key in
+        '' | [!A-Za-z_]* | *[!A-Za-z0-9_]*) continue ;;
+      esac
+      export "${key}=${val}"
+      ;;
+  esac
+done < "$env_file"
+
+case $svc in
+  core) bin=$CORE_BIN ;;
+  runtime) bin=$RUNTIME_BIN ;;
+esac
+
+if [ "$(id -u)" = 0 ]; then
+  exec s6-setuidgid "${APP_UID}:${APP_UID}" "$bin" "$@"
+else
+  exec "$bin" "$@"
+fi

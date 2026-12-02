@@ -120,8 +120,8 @@ st_cleanup() {
   # Core stopped for a migration that stopped short of the switch: started
   # again as it was, on what core.env still says.
   if [ -n "$st_stopped" ]; then
-    echo "$ST_NAME: starting Core again, as it was" >&2
-    st_compose up -d --no-deps core >&2 || :
+    echo "$ST_NAME: starting tenant again, as it was" >&2
+    st_compose up -d --no-deps tenant >&2 || :
   fi
 }
 # st_tmpdir: a directory of root's for this run, removed when it ends: in
@@ -1003,14 +1003,14 @@ st_core_reads_lookup() {
     return 0
   fi
   st_needs="$st_needs needs a Core whose help names S3_BUCKET_LOOKUP (any from its main since its PR #46, d8f256c)"
-  if [ -z "$(st_setting "$STATE/images.env" CORE_REF)" ]; then
-    echo "$st_needs: the first Core this server deploys must be one"
+  if [ -z "$(st_setting "$STATE/images.env" TENANT_REF)" ]; then
+    echo "$st_needs: the first tenant image this server deploys must have one"
     # shellcheck disable=SC2034 # setup-server.sh's, for what is left
     st_core_first=1
     return 0
   fi
-  st_help=$(st_compose run --rm --no-deps -T core help < /dev/null) ||
-    st_die "$st_needs, and the help of the one this server runs, which says whether it is one, did not run (above). Nothing was changed"
+  st_help=$(st_compose exec -T tenant /usr/local/bin/aishie-ctl core help < /dev/null) ||
+    st_die "$st_needs, and the help of the Core this server runs, which says whether it is one, did not run (above). Nothing was changed"
   case $st_help in
     *S3_BUCKET_LOOKUP*) ;;
     *) st_die "$st_needs, and the one this server runs is older (aishie core help): update it first (aishie-update), then run this again. Nothing was changed" ;;
@@ -1105,11 +1105,11 @@ st_migrate() {
   # nothing is uploaded that would not be copied.
   exec 9> "$LOCK_FILE"
   flock -w 600 9 || st_die "aishie-update has held its lock for ten minutes: nothing was switched; run this again later"
-  st_deployed=$(st_setting "$STATE/images.env" CORE_REF)
-  st_say "What was uploaded meanwhile, with Core stopped"
+  st_deployed=$(st_setting "$STATE/images.env" TENANT_REF)
+  st_say "What was uploaded meanwhile, with tenant stopped"
   if [ -n "$st_deployed" ]; then
     st_stopped=1
-    st_compose stop core
+    st_compose stop tenant
   fi
   st_plan
   cp "$st_tmp/todo" "$st_tmp/todo2"
@@ -1127,14 +1127,14 @@ st_migrate() {
   mv "$ETC/core.env.new" "$ETC/core.env"
   echo "core.env: BLOB_STORE=$st_to; the one before is $st_backup"
   if [ -n "$st_deployed" ]; then
-    if ! { st_compose up -d --no-deps core && st_healthy; }; then
+    if ! { st_compose up -d --no-deps --force-recreate tenant && st_healthy; }; then
       cp -p "$st_backup" "$ETC/core.env"
-      st_compose up -d --no-deps core || :
-      st_die "Core did not report healthy on the other side (aishie logs core says why): core.env is as it was, and Core starts on it again"
+      st_compose up -d --no-deps --force-recreate tenant || :
+      st_die "tenant did not report healthy on the other side (aishie logs tenant says why): core.env is as it was, and tenant starts on it again"
     fi
     echo "Core reports healthy"
   else
-    echo "Core is not deployed yet: it starts with this when aishie-update deploys it"
+    echo "tenant is not deployed yet: it starts with this when aishie-update deploys it"
   fi
 
   echo
@@ -1188,8 +1188,7 @@ st_usage() {
 st_main() {
   # compose.yaml reads these from aishie.env and images.env, and the same
   # names in this process's environment would win over both files.
-  unset HOST ENVIRONMENT CORE_IMAGE RUNTIME_IMAGE WEB_IMAGE CORE_REF RUNTIME_REF WEB_REF \
-    AISHIE_SUBNET AISHIE_CADDY_IP RUNTIME_STOP_GRACE FRAME_ANCESTORS
+  unset HOST ENVIRONMENT TENANT_IMAGE TENANT_REF AISHIE_SUBNET AISHIE_CADDY_IP TENANT_STOP_GRACE FRAME_ANCESTORS
   export AISHIE_ETC="$ETC" AISHIE_STATE="$STATE"
   st_cmd=${1:-status}
   [ $# -eq 0 ] || shift

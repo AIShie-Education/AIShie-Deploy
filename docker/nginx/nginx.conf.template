@@ -1,0 +1,91 @@
+daemon off;
+worker_processes auto;
+pid /run/nginx.pid;
+error_log /dev/stderr warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    access_log off;
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 65;
+    server_tokens off;
+    client_max_body_size 0;
+
+    map $http_x_forwarded_proto $forwarded_proto {
+        default $http_x_forwarded_proto;
+        ""      $scheme;
+    }
+
+    server {
+        listen 80 default_server;
+        listen [::]:80 default_server;
+        server_name _;
+
+        root /usr/share/nginx/html;
+        index index.html;
+
+        # AIshie Core: API, streaming MCP endpoint, healthz, and OAuth metadata.
+        location ~ ^/(v1(/.*)?|mcp(/.*)?|healthz|\.well-known/(oauth-.*|openid-configuration))$ {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-Proto $forwarded_proto;
+            proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            gzip off;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+        }
+
+        # Agent Runtime public API (9091 only; internal 9090 is never proxied).
+        # Strips browser cookies because authentication uses Core Ed25519 bearer assertions.
+        location ^~ /runtime/api/ {
+            proxy_pass http://127.0.0.1:9091;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-Proto $forwarded_proto;
+            proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+            proxy_set_header Cookie "";
+            proxy_buffering off;
+            proxy_request_buffering off;
+            gzip off;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+        }
+
+        # Hashed static frontend bundles: immutable cache; missing files return 404.
+        location ^~ /assets/ {
+            gzip on;
+            gzip_vary on;
+            gzip_min_length 256;
+            gzip_types text/css application/javascript text/javascript application/json image/svg+xml;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Content-Security-Policy "frame-ancestors ${FRAME_ANCESTORS}" always;
+            try_files $uri =404;
+        }
+
+        # SPA shell, /version.json, and non-asset files: always revalidate.
+        location / {
+            gzip on;
+            gzip_vary on;
+            gzip_min_length 256;
+            gzip_types text/plain text/css application/json application/javascript text/javascript image/svg+xml;
+            add_header Cache-Control "no-cache" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Content-Security-Policy "frame-ancestors ${FRAME_ANCESTORS}" always;
+            try_files $uri /index.html;
+        }
+    }
+}

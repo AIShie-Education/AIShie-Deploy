@@ -57,9 +57,9 @@ setup() {
   unset S3_LIST S3_HEAD S3_CORS_GET S3_CORS_PUT S3_DOWN RCLONE_PULL_FAIL RCLONE_FAIL RCLONE_CORRUPT RCLONE_ATTACH FLOCK_FAIL NOT_ROOT OLD_CORE_HELP HELP_FAIL \
     AISHIE_STORAGE AISHIE_S3_BUCKET AISHIE_S3_REGION AISHIE_S3_ENDPOINT AISHIE_S3_PATH_STYLE AISHIE_R2_ACCOUNT_ID \
     AISHIE_R2_JURISDICTION AISHIE_S3_ACCESS_KEY AISHIE_S3_SECRET_KEY
-  image core "$A" v0.2.0 abc1234
-  echo "CORE_REF=$REG/aishie-core@sha256:$A" > "$FAKE/state/images.env"
-  echo "$REG/aishie-core@sha256:$A" > "$FAKE/running/core"
+  image tenant "$A" v0.2.0 abc1234
+  echo "TENANT_REF=$REG/aishie-tenant@sha256:$A" > "$FAKE/state/images.env"
+  echo "$REG/aishie-tenant@sha256:$A" > "$FAKE/running/tenant"
   printf 'HOST=test.aishie.app\nENVIRONMENT=edge\n' > "$FAKE/etc/aishie.env"
   cat > "$FAKE/etc/core.env" <<EOF
 # AIshieCore's settings.
@@ -226,7 +226,7 @@ said "A dry run: nothing was copied" || fail "said: $(cat "$FAKE/out")"
 said "the bucket has no CORS rule yet" || fail "did not say the bucket's CORS rule is missing: $(cat "$FAKE/out")"
 [ "$(sums)" = "$before" ] || fail "changed core.env"
 ! called "rclone copy" || fail "copied: $(grep 'rclone copy' "$CALLS")"
-! called "compose .* stop core" || fail "stopped Core"
+! called "compose .* stop tenant" || fail "stopped tenant"
 ! grep -q '^PUT ' "$FAKE/s3-requests" || fail "wrote to the bucket: $(grep '^PUT ' "$FAKE/s3-requests")"
 [ "$(find "$FAKE/bucket" -type f | wc -l)" = 1 ] || fail "the bucket changed: $(find "$FAKE/bucket" -type f)"
 called "docker pull -q rclone/rclone:1.75.1@sha256:" || fail "rclone's image not pinned by digest: $(grep 'docker pull' "$CALLS")"
@@ -267,10 +267,10 @@ called "curl .*-X PUT .*-H Content-MD5: " || fail "PutBucketCors without its MD5
 # The copy while Core ran, then Core stopped under aishie-update's lock for
 # what came in meanwhile, the check, the switch, and Core started on it.
 [ "$(line 'rclone copy')" -lt "$(line 'flock -w 600 9')" ] || fail "the first copy was not before the lock"
-[ "$(line 'flock -w 600 9')" -lt "$(line 'compose .* stop core')" ] || fail "Core was stopped outside the lock"
-[ "$(line 'compose .* stop core')" -lt "$(grep -n "rclone copy .*/work/group" "$CALLS" | tail -n 1 | cut -d: -f1)" ] || fail "no copy with Core stopped"
+[ "$(line 'flock -w 600 9')" -lt "$(line 'compose .* stop tenant')" ] || fail "tenant was stopped outside the lock"
+[ "$(line 'compose .* stop tenant')" -lt "$(grep -n "rclone copy .*/work/group" "$CALLS" | tail -n 1 | cut -d: -f1)" ] || fail "no copy with tenant stopped"
 called "rclone check --one-way --checkers 16 --files-from /work/check.keys /data/blobs dst:aishie-files" || fail "no check by checksum: $(grep 'rclone check' "$CALLS")"
-called "compose .* up -d --no-deps core" || fail "Core not started again"
+called "compose .* up -d --no-deps --force-recreate tenant" || fail "tenant not started again"
 [ "$(setting core.env BLOB_STORE)" = s3 ] || fail "BLOB_STORE=$(setting core.env BLOB_STORE)"
 [ "$(setting core.env S3_ENDPOINT)" = s3.ap-east-1.amazonaws.com ] || fail "S3_ENDPOINT=$(setting core.env S3_ENDPOINT)"
 [ "$(setting core.env S3_BUCKET)" = aishie-files ] || fail "S3_BUCKET=$(setting core.env S3_BUCKET)"
@@ -368,7 +368,7 @@ if RCLONE_CORRUPT=courses/$C1/$U2 aws migrate --to s3; then fail "passed with a 
 said "not the same on both sides" || fail "said: $(cat "$FAKE/out")"
 said "md5 differ" || fail "did not show rclone's check: $(cat "$FAKE/out")"
 [ "$(sums)" = "$before" ] || fail "changed core.env"
-! called "compose .* stop core" || fail "stopped Core"
+! called "compose .* stop tenant" || fail "stopped tenant"
 # ... or one uploaded while Core was stopped: Core is started again, as it
 # was.
 setup corrupt-while-stopped
@@ -381,28 +381,28 @@ EOF
 chmod +x "$FAKE/on-stop"
 if RCLONE_CORRUPT=courses/$C1/$U5 aws migrate --to s3; then fail "passed with a file that differs"; fi
 said "the two sides differ" || fail "said: $(cat "$FAKE/out")"
-said "starting Core again, as it was" || fail "said: $(cat "$FAKE/out")"
-[ "$(line 'compose .* stop core')" -lt "$(grep -n 'compose .* up -d --no-deps core' "$CALLS" | tail -n 1 | cut -d: -f1)" ] || fail "Core not started after it was stopped"
+said "starting tenant again, as it was" || fail "said: $(cat "$FAKE/out")"
+[ "$(line 'compose .* stop tenant')" -lt "$(grep -n 'compose .* up -d --no-deps tenant' "$CALLS" | tail -n 1 | cut -d: -f1)" ] || fail "tenant not started after it was stopped"
 [ "$(sums)" = "$before" ] || fail "changed core.env"
 
-# Core does not come up on the bucket: core.env is put back, and Core
+# tenant does not come up on the bucket: core.env is put back, and tenant
 # started on it again.
 setup unhealthy
 before=$(sums)
 unhealthy "$A"
-if aws migrate --to s3; then fail "passed with Core unhealthy"; fi
-said "Core did not report healthy on the other side" || fail "said: $(cat "$FAKE/out")"
+if aws migrate --to s3; then fail "passed with tenant unhealthy"; fi
+said "tenant did not report healthy on the other side" || fail "said: $(cat "$FAKE/out")"
 [ "$(sums)" = "$before" ] || fail "core.env not put back"
-[ "$(grep -c 'compose .* up -d --no-deps core' "$CALLS")" = 2 ] || fail "Core not started again on the old core.env"
+[ "$(grep -c 'compose .* up -d --no-deps --force-recreate tenant' "$CALLS")" = 2 ] || fail "tenant not started again on the old core.env"
 
-# Core not deployed yet: core.env switched, and nothing started.
+# tenant not deployed yet: core.env switched, and nothing started.
 setup not-deployed
 echo "# nothing deployed yet" > "$FAKE/state/images.env"
 aws migrate --to s3 || fail "exit $?: $(cat "$FAKE/out")"
 [ "$(setting core.env BLOB_STORE)" = s3 ] || fail "BLOB_STORE=$(setting core.env BLOB_STORE)"
-! called "compose .* stop core" || fail "stopped Core"
-! called "compose .* up" || fail "started Core"
-said "Core is not deployed yet" || fail "said: $(cat "$FAKE/out")"
+! called "compose .* stop tenant" || fail "stopped tenant"
+! called "compose .* up" || fail "started tenant"
+said "tenant is not deployed yet" || fail "said: $(cat "$FAKE/out")"
 
 # The bucket refuses: nothing copied, nothing changed, and why, from the
 # answer's code and message, never the whole of it (it names the key).
@@ -496,7 +496,7 @@ s3dns || fail "exit $?: $(cat "$FAKE/out")"
 [ "$(setting core.env S3_BUCKET_LOOKUP)" = dns ] || fail "S3_BUCKET_LOOKUP=$(setting core.env S3_BUCKET_LOOKUP)"
 [ "$(setting core.env S3_ENDPOINT) $(setting core.env S3_REGION)" = "s3.example.com nl-ams" ] ||
   fail "S3_ENDPOINT and S3_REGION: $(setting core.env S3_ENDPOINT) $(setting core.env S3_REGION)"
-called "compose .* run --rm --no-deps -T core help" || fail "did not ask Core's help"
+called "compose .* exec -T tenant /usr/local/bin/aishie-ctl core help" || fail "did not ask Core's help"
 [ "$(line 'core help')" -lt "$(line 'aws-sigv4')" ] || fail "asked Core's help after reaching the bucket"
 grep -q "^GET https://files.s3.example.com/?list-type=2" "$FAKE/s3-requests" || fail "the check, not in the host name: $(head -n 1 "$FAKE/s3-requests")"
 ! grep -q "^[A-Z]* https://s3.example.com/" "$FAKE/s3-requests" || fail "a request by the path: $(grep "https://s3.example.com/" "$FAKE/s3-requests")"
@@ -531,7 +531,7 @@ said "update it first (aishie-update)" || fail "said: $(cat "$FAKE/out")"
 setup to-s3-dns-no-help
 before=$(sums)
 if HELP_FAIL=1 s3dns; then fail "passed with a help that did not run"; fi
-said "the help of the one this server runs, which says whether it is one, did not run (above). Nothing was changed" || fail "said: $(cat "$FAKE/out")"
+said "the help of the Core this server runs, which says whether it is one, did not run (above). Nothing was changed" || fail "said: $(cat "$FAKE/out")"
 said "Error response from daemon: No such image" || fail "Docker's error not shown: $(cat "$FAKE/out")"
 ! said "is older" || fail "said the Core is older: $(cat "$FAKE/out")"
 [ "$(sums)" = "$before" ] || fail "changed core.env"
@@ -540,7 +540,7 @@ said "Error response from daemon: No such image" || fail "Docker's error not sho
 setup to-s3-dns-not-deployed
 echo "# nothing deployed yet" > "$FAKE/state/images.env"
 OLD_CORE_HELP=1 s3dns || fail "exit $?: $(cat "$FAKE/out")"
-said "the first Core this server deploys must be one" || fail "said: $(cat "$FAKE/out")"
+said "the first tenant image this server deploys must have one" || fail "said: $(cat "$FAKE/out")"
 ! called "core help" || fail "asked the help of a Core not deployed"
 [ "$(setting core.env S3_BUCKET_LOOKUP)" = dns ] || fail "S3_BUCKET_LOOKUP=$(setting core.env S3_BUCKET_LOOKUP)"
 # A setting Core would refuse to start on.

@@ -82,8 +82,7 @@ COMPOSE_MIN=2.24
 # compose.yaml reads these from aishie.env and images.env, and the same
 # names in this process's environment would win over both files, as they
 # would for aishie-update, which clears them too.
-unset HOST ENVIRONMENT CORE_IMAGE RUNTIME_IMAGE WEB_IMAGE CORE_REF RUNTIME_REF WEB_REF \
-  AISHIE_SUBNET AISHIE_CADDY_IP RUNTIME_STOP_GRACE FRAME_ANCESTORS
+unset HOST ENVIRONMENT TENANT_IMAGE TENANT_REF AISHIE_SUBNET AISHIE_CADDY_IP TENANT_STOP_GRACE FRAME_ANCESTORS
 
 say() { printf '\n== %s\n' "$*"; }
 die() { echo "setup-server.sh: $*" >&2; exit 1; }
@@ -257,17 +256,15 @@ ENVIRONMENT=$2
 EOF
   if [ "$2" = stable ]; then
     cat >> "$f.new" <<'EOF'
-# Stable follows releases: set each to one, e.g.
-# ghcr.io/aishie-education/aishie-core:1.2.3, then run aishie-update.
+# Stable follows releases: set TENANT_IMAGE to one, e.g.
+# ghcr.io/aishie-education/aishie-tenant:1.2.3, then run aishie-update.
 EOF
   fi
   cat >> "$f.new" <<EOF
-CORE_IMAGE=${channel:+$REGISTRY/aishie-core:$channel}
-RUNTIME_IMAGE=${channel:+$REGISTRY/aishie-agent-runtime:$channel}
-WEB_IMAGE=${channel:+$REGISTRY/aishie-frontend:$channel}
+TENANT_IMAGE=${channel:+$REGISTRY/aishie-tenant:$channel}
 AISHIE_SUBNET=172.30.83.0/24
 AISHIE_CADDY_IP=172.30.83.10
-RUNTIME_STOP_GRACE=30s
+TENANT_STOP_GRACE=60s
 # Optional, and unset: FRAME_ANCESTORS, the other sites that may show AIshie
 # in a frame (only its own pages may while it is unset). The example file
 # says how to write it.
@@ -313,8 +310,8 @@ EOF
   cat > "$ETC/core.env.new" <<EOF
 # AIshieCore's settings: every one is explained in
 # /opt/aishie/env/core.env.example. One NAME=value per line, no quotes, no
-# comment after a value. After a change: aishie compose up -d core
-DATABASE_URL=postgres://aishie_core:$core_pw@postgres:5432/aishie_core?sslmode=disable
+# comment after a value. After a change: aishie compose up -d --force-recreate tenant
+DATABASE_URL=postgres://aishie_core:$core_pw@127.0.0.1:5432/aishie_core?sslmode=disable
 # It must never change: keep a copy off the server.
 SIGNING_KEY=$(secret 32)
 # Seals the client secrets of the single sign-on providers set up from the
@@ -326,8 +323,8 @@ EOF
   cat > "$ETC/runtime.env.new" <<EOF
 # The AIshieAgent Runtime's settings: every one is explained in
 # /opt/aishie/env/runtime.env.example. One NAME=value per line, no quotes,
-# no comment after a value. After a change: aishie compose up -d runtime
-DATABASE_URL=postgres://aishie_runtime:$runtime_pw@postgres:5432/aishie_runtime?sslmode=disable
+# no comment after a value. After a change: aishie compose up -d --force-recreate tenant
+DATABASE_URL=postgres://aishie_runtime:$runtime_pw@127.0.0.1:5432/aishie_runtime?sslmode=disable
 LOG_FORMAT=json
 KMS_KEY_ID=local:/secrets/kek/v1
 EOF
@@ -466,8 +463,8 @@ runtime_credential() {
     echo "$f is there already: left as it is"
     return 0
   fi
-  if ! grep -q '^CORE_REF=.' "$STATE/images.env" 2>/dev/null; then
-    echo "Core is not deployed yet: the runtime is given its credential for Core once it is (below)"
+  if ! grep -q '^TENANT_REF=.' "$STATE/images.env" 2>/dev/null; then
+    echo "Tenant is not deployed yet: the runtime is given its credential for Core once it is (below)"
     credential_left=1
     return 0
   fi
@@ -507,29 +504,27 @@ install_files() {
 # compose: the stack's, as aishie-update runs it.
 compose() { docker compose --project-directory "$APP" -f "$APP/compose.yaml" "$@"; }
 
-# pull_check: whether this server can pull each channel's image. Prints the
-# ones it cannot.
+# pull_check: whether this server can pull TENANT_IMAGE.
 pull_check() {
   bad=
-  for v in CORE_IMAGE RUNTIME_IMAGE WEB_IMAGE; do
-    img=$(sed -n "s/^$v=//p" "$ETC/aishie.env" | tail -n 1)
-    [ -n "$img" ] || continue
+  img=$(sed -n 's/^TENANT_IMAGE=//p' "$ETC/aishie.env" | tail -n 1)
+  if [ -n "$img" ]; then
     if docker pull -q "$img" >/dev/null 2>"$STATE/pull.err"; then
       echo "can pull $img"
     else
       echo "cannot pull $img: $(tail -n 1 "$STATE/pull.err")"
       bad=1
     fi
-  done
+  fi
   rm -f "$STATE/pull.err"
   [ -z "$bad" ]
 }
 
 pull_help() {
   cat <<EOF
-   The images are public packages of the AIShie-Education organization on
-   GitHub's registry, ghcr.io, which this server pulls with no login. The
-   error above says why it could not:
+   The single-tenant image is a public package of the AIShie-Education
+   organization on GitHub's registry, ghcr.io, which this server pulls with no
+   login. The error above says why it could not:
    - denied or unauthorized: an old login to ghcr.io, whose token has
      expired, is still sent with every pull. As root: docker logout ghcr.io
    - not found: the channel in $ETC/aishie.env names an image or a tag that
@@ -618,13 +613,9 @@ MSG
   # aishie.env), in the two files the Caddyfile imports: before Caddy's
   # configuration is checked, and Caddy started or reloaded with it, below.
   fp_write || die "$fp_why: $APP/caddy/front-proxy is left as it was. Set it right in $ETC/aishie.env (README.md, Behind Cloudflare), then run this again"
-  # The newest PostgreSQL 18 and Caddy 2. Caddy takes its own when it is
-  # started below; PostgreSQL's waits for a person (README.md, PostgreSQL's
-  # major version). Docker Hub may refuse for a while (it limits pulls): the
-  # images this server has do until then, and one it lacks is pulled when it
-  # is first needed, or the step that needs it says why not.
-  compose pull -q postgres caddy ||
-    echo "could not pull the newest postgres:18 and caddy:2 (above): going on with the ones this server has"
+  # Pull newest Caddy image before validation/startup; continue with existing on error.
+  compose pull -q caddy ||
+    echo "could not pull the newest caddy:2 (above): going on with the one this server has"
   # Caddy checks its configuration here before it is the one Caddy runs.
   host=$(sed -n 's/^HOST=//p' "$ETC/aishie.env" | tail -n 1)
   docker run --rm --network none -e "HOST=$host" -v "$APP/caddy:/etc/caddy:ro" caddy:2 \
@@ -649,50 +640,40 @@ MSG
   fi
   echo "Docker publishes Caddy's 80 and 443 whatever ufw says; nothing else is published beyond 127.0.0.1"
 
-  say "PostgreSQL and Caddy"
-  # PostgreSQL is never recreated here: a change to it is for a person to
-  # make (README.md, PostgreSQL's major version). Caddy takes this copy's
-  # Caddyfile.
-  compose up -d --no-recreate --wait --wait-timeout 180 postgres
+  say "Caddy"
   compose up -d --no-deps caddy
   compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
 
-  say "The images"
+  say "The tenant image"
   pull_left=
   pull_check || pull_left=1
   failed=
   credential_left=
-  if [ "$environment" = stable ] && ! grep -q '^CORE_IMAGE=.' "$ETC/aishie.env"; then
-    echo "not updating: stable's channels are not set yet (below)"
+  if [ "$environment" = stable ] && ! grep -q '^TENANT_IMAGE=.' "$ETC/aishie.env"; then
+    echo "not updating: stable's channel is not set yet (below)"
     runtime_credential
   else
-    # Core, the runtime and the web, in that order, each by the safe
-    # sequence. A run stops at the first service it cannot deploy (an image
-    # it cannot pull, say), and the next one, by the timer, goes on from
-    # there once the cause is gone.
     say "The first update (aishie-update)"
     "$BIN/aishie-update" || { failed=1; echo "aishie-update stopped (above): docs/troubleshooting.md" >&2; }
-    # Core is migrated now, if it is deployed at all: the agent_runtime
-    # service is there to issue the credential to.
     runtime_credential
-    # A change to stack.yaml reaches a service when it is recreated: now,
-    # with the image it runs, for any whose configuration changed. Under
-    # aishie-update's lock, so as not to cross a run of the timer's.
+    # Apply any stack.yaml or secrets_key additions under aishie-update's lock.
     (
       exec 9>"$LOCK_FILE"
       flock -w 600 9 || die "aishie-update has held its lock for ten minutes: run this again later"
-      for s in core runtime web; do
-        if grep -q "^$(echo "$s" | tr '[:lower:]' '[:upper:]')_REF=" "$STATE/images.env" 2>/dev/null; then
-          compose up -d --no-deps "$s"
+      if grep -q '^TENANT_REF=' "$STATE/images.env" 2>/dev/null; then
+        if [ -n "$secrets_key_added" ]; then
+          compose up -d --no-deps --force-recreate tenant
+        else
+          compose up -d --no-deps tenant
         fi
-      done
+      fi
     ) || failed=1
   fi
 
   say "Done. What is left"
   n=1
   if [ -n "$pull_left" ]; then
-    echo "$n. Let this server pull the images it could not (above):"
+    echo "$n. Let this server pull the tenant image (above):"
     pull_help
     n=$((n + 1))
   fi
@@ -703,16 +684,16 @@ $n. Give the bucket the CORS rule above: until it has it, uploads from the site
 EOF
     n=$((n + 1))
   fi
-  if [ "$environment" = stable ] && ! grep -q '^CORE_IMAGE=.' "$ETC/aishie.env"; then
+  if [ "$environment" = stable ] && ! grep -q '^TENANT_IMAGE=.' "$ETC/aishie.env"; then
     cat <<EOF
-$n. Set the releases stable runs, CORE_IMAGE, RUNTIME_IMAGE and WEB_IMAGE, in
-   $ETC/aishie.env (e.g. $REGISTRY/aishie-core:1.2.3), then: aishie-update
+$n. Set the release stable runs, TENANT_IMAGE, in $ETC/aishie.env
+   (e.g. $REGISTRY/aishie-tenant:1.2.3), then: aishie-update
 EOF
     if [ -n "$st_core_first" ]; then
       cat <<EOF
    The bucket needs a Core whose help names S3_BUCKET_LOOKUP (above), which
-   aishie-update does not check: CORE_IMAGE must be one, as
-     docker run --rm IMAGE help | grep S3_BUCKET_LOOKUP
+   aishie-update does not check: TENANT_IMAGE must include one, as
+     docker run --rm --entrypoint /usr/local/bin/aishie-core IMAGE help | grep S3_BUCKET_LOOKUP
    says, or Core will not reach the bucket and the first update fails.
 EOF
     fi
@@ -720,9 +701,9 @@ EOF
   fi
   if [ -n "$credential_left" ]; then
     cat <<EOF
-$n. The runtime's credential for Core, which it hosts agents with, once Core
-   runs (aishie-update --status) a release with the agent_runtime service,
-   migration 0025 (README.md, The runtime's credential for Core):
+$n. The runtime's credential for Core, which it hosts agents with, once the
+   tenant container runs (aishie-update --status) a Core release with the
+   agent_runtime service, migration 0025:
      aishie runtime-credential
 EOF
     n=$((n + 1))
@@ -744,7 +725,7 @@ EOF
   fi
   n=$((n + 1))
   cat <<EOF
-$n. The first administrator, once Core runs (aishie-update --status): it asks
+$n. The first administrator, once the tenant container runs (aishie-update --status): it asks
    for a name, an email and a password, then restarts Core, and the
    administrator signs in at https://$host with that email and password:
      aishie admin
@@ -757,7 +738,7 @@ $n. Agents (README.md, Hosting agents): each is hosted one way for good, chosen
    one. An operator's own runtime agent is a YAML in $ETC/runtime/agents,
    readable by group $APP_UID, that names its agent_id and holds no token:
      install -g $APP_UID -m 640 tutor.yaml $ETC/runtime/agents/
-     aishie runtime check --live && aishie compose kill -s HUP runtime
+     aishie runtime check --live && aishie compose exec -T tenant s6-svc -h /run/service/runtime
 EOF
   n=$((n + 1))
   cat <<EOF

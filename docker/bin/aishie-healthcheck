@@ -1,0 +1,22 @@
+#!/bin/sh
+# Docker HEALTHCHECK for the single-tenant All-in-One container: verifies Nginx +
+# Core (:80/healthz), Agent Runtime (:9090/healthz), and Frontend (:80/version.json).
+set -eu
+
+core=$(curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:80/healthz | tr -d ' \t\r\n') || exit 1
+case $core in
+  *'"status":"ok"'*) ;;
+  *) exit 1 ;;
+esac
+
+runtime=$(curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:9090/healthz | tr -d ' \t\r\n') || exit 1
+case $runtime in
+  *'"status":"ok"'*) ;;
+  *) exit 1 ;;
+esac
+
+web=$(curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:80/version.json | tr -d ' \t\r\n') || exit 1
+case $web in
+  *'"commit":"'*) ;;
+  *) exit 1 ;;
+esac

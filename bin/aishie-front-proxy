@@ -62,8 +62,7 @@ FP_DOH_URL=https://cloudflare-dns.com/dns-query
 
 # compose.yaml reads these from aishie.env and images.env, and the same
 # names in this process's environment would win over both files.
-unset HOST ENVIRONMENT CORE_IMAGE RUNTIME_IMAGE WEB_IMAGE CORE_REF RUNTIME_REF WEB_REF \
-  AISHIE_SUBNET AISHIE_CADDY_IP RUNTIME_STOP_GRACE FRAME_ANCESTORS
+unset HOST ENVIRONMENT TENANT_IMAGE TENANT_REF AISHIE_SUBNET AISHIE_CADDY_IP TENANT_STOP_GRACE FRAME_ANCESTORS
 export AISHIE_ETC="$ETC" AISHIE_STATE="$STATE"
 
 fp_proxy='' fp_only='' fp_list='' fp_source='' fp_why='' fp_changed=''

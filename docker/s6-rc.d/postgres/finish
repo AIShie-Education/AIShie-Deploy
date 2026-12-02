@@ -1,0 +1,2 @@
+#!/bin/sh
+printf 's6: postgres stopped (code=%s signal=%s)\n' "${1:-}" "${2:-}" >&2

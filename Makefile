@@ -6,9 +6,9 @@
 SHELL       := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
-# The POSIX sh scripts, which the server runs, and the tests', which are bash.
-SH_SCRIPTS   := bin/aishie-update bin/aishie bin/aishie-storage bin/aishie-front-proxy setup-server.sh postgres/initdb/10-aishie.sh
-BASH_SCRIPTS := $(wildcard tests/*.sh)
+# The POSIX sh scripts, which the server and container run, and the scripts/tests, which are bash.
+SH_SCRIPTS   := bin/aishie-update bin/aishie bin/aishie-storage bin/aishie-front-proxy setup-server.sh postgres/initdb/10-aishie.sh docker/bin/aishie-ctl docker/bin/aishie-healthcheck $(wildcard docker/s6/*.sh) $(wildcard docker/s6-rc.d/*/run) $(wildcard docker/s6-rc.d/*/finish)
+BASH_SCRIPTS := scripts/fetch-artifacts.sh $(wildcard tests/*.sh)
 
 ACTIONLINT_VERSION ?= v1.7.12
 CADDY_IMAGE        ?= caddy:2
