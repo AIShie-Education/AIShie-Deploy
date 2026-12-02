@@ -4,7 +4,7 @@ FROM node:22-bookworm-slim AS node-runtime
 
 FROM postgres:18
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG S6_OVERLAY_VERSION=3.2.0.2
 ARG CORE_VERSION=unknown
 ARG RUNTIME_VERSION=unknown
@@ -90,6 +90,7 @@ RUN chmod 0755 \
       /etc/s6-overlay/s6-rc.d/nginx/run \
       /etc/s6-overlay/s6-rc.d/nginx/finish \
  && node --version \
+ && node -e 'const fs=require("fs"),want=process.arch==="arm64"?183:process.arch==="x64"?62:0;if(!want)process.exit(1);for(const p of["/usr/local/bin/node","/usr/local/bin/aishie-core","/usr/local/bin/aishie-agent-runtime","/command/s6-svc"]){const b=fs.readFileSync(fs.realpathSync(p));if(b.subarray(0,4).toString("hex")!=="7f454c46"||b.readUInt16LE(18)!==want){console.error("ELF arch mismatch:",p,b.readUInt16LE(18),"expected",want);process.exit(1);}}' \
  && aishie-core version \
  && aishie-agent-runtime version \
  && /usr/local/bin/aishie-ctl version \
