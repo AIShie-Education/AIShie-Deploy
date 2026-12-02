@@ -108,6 +108,9 @@ case $svc in
 esac
 
 if [ "$(id -u)" = 0 ]; then
+  if [ -x /command/s6-setuidgid ]; then
+    exec /command/s6-setuidgid "${APP_UID}:${APP_UID}" "$bin" "$@"
+  fi
   exec s6-setuidgid "${APP_UID}:${APP_UID}" "$bin" "$@"
 else
   exec "$bin" "$@"

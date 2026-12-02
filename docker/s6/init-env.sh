@@ -5,11 +5,12 @@
 set -eu
 umask 077
 
-if [ -z "${__AISHIE_WITH_CONTENV:-}" ] && [ -d /var/run/s6/container_environment ] && [ -x /command/with-contenv ]; then
-  export __AISHIE_WITH_CONTENV=1
-  exec /command/with-contenv "$0" "$@"
+if [ "${1:-}" != "--contenv-loaded" ] && [ -d /var/run/s6/container_environment ] && [ -x /command/with-contenv ]; then
+  exec /command/with-contenv "$0" --contenv-loaded "$@"
 fi
-unset __AISHIE_WITH_CONTENV
+if [ "${1:-}" = "--contenv-loaded" ]; then
+  shift
+fi
 
 env_only=0
 if [ "${1:-}" = "--env-only" ]; then
