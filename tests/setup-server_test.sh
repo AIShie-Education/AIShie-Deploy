@@ -343,7 +343,9 @@ done
 ls "$AISHIE_BACKUPS"/core-pre-single-tenant-*.dump >/dev/null 2>&1 || fail "missing core pre-migration dump"
 ls "$AISHIE_BACKUPS"/runtime-pre-single-tenant-*.dump >/dev/null 2>&1 || fail "missing runtime pre-migration dump"
 grep -q "^TENANT_REF=$REG/aishie-tenant@sha256:$A$" "$AISHIE_STATE/images.env" || fail "tenant not deployed after legacy upgrade"
-[ ! -e "$AISHIE_STATE/core.last" ] && [ ! -e "$AISHIE_STATE/runtime.checked" ] && [ ! -e "$AISHIE_STATE/web.failed" ] || fail "legacy state files remained"
+for sf in core.last runtime.checked web.failed; do
+  [ ! -e "$AISHIE_STATE/$sf" ] || fail "legacy state file remained: $sf"
+done
 
 [ "$failed" = 0 ] && echo "setup-server.sh: ok"
 exit "$failed"
