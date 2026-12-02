@@ -277,7 +277,7 @@ behind_note() {
 backup_db() {
   db_svc=$1
   f=$BACKUPS/$db_svc-deploy-$(date -u +%Y%m%dT%H%M%SZ).dump
-  if compose exec -T tenant pg_dump -U postgres -Fc "aishie_$db_svc" > "$f.part" && [ -s "$f.part" ]; then
+  if compose exec -T -u postgres tenant pg_dump -U postgres -Fc "aishie_$db_svc" > "$f.part" && [ -s "$f.part" ]; then
     mv "$f.part" "$f"
   else
     rm -f "$f.part"

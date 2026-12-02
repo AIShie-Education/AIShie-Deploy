@@ -48,7 +48,7 @@ though the one running keeps running.
 
    ```
    aishie core migrate force <N - 1>
-   aishie compose exec postgres psql -U postgres -d aishie_runtime \
+   aishie compose exec -u postgres tenant psql -U postgres -d aishie_runtime \
      -c 'UPDATE schema_migrations SET version = <N - 1>, dirty = false'   # the runtime has no migrate force
    ```
 

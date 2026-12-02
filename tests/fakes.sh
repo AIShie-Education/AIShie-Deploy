@@ -101,6 +101,7 @@ compose() {
       echo "$id" ;;
     "exec -T "*)
       shift 2
+      if [ "${1:-}" = "-u" ]; then shift 2; fi
       svc=$1
       shift
       if [ "$svc" = caddy ] && [ "${1:-} ${2:-}" = "caddy reload" ]; then
@@ -228,7 +229,29 @@ case $1 in
     esac ;;
   wait) cat "$FAKE/oneoff/$2/code" ;;
   logs) cat "$FAKE/oneoff/$2/out" ;;
-  rm) rm -rf "$FAKE/oneoff/${*: -1}" ;;
+  ps)
+    if [ -d "$FAKE/legacy" ]; then
+      case " $* " in
+        *" -a "*) ls -1 "$FAKE/legacy" 2>/dev/null || true ;;
+        *)
+          for _f in "$FAKE/legacy"/*; do
+            [ -e "$_f" ] && [ "$(cat "$_f")" = running ] && basename "$_f"
+          done ;;
+      esac
+    fi ;;
+  stop)
+    name=${*: -1}
+    if [ -e "$FAKE/legacy/$name" ]; then echo stopped > "$FAKE/legacy/$name"; fi ;;
+  exec)
+    shift
+    if [ "${1:-}" = "-u" ]; then shift 2; fi
+    cname=$1; shift
+    case "$cname:$*" in
+      aishie-postgres-1:"pg_dump -U postgres -Fc "*)
+        echo "PGDMP legacy dump of ${*: -1}"
+        exit "${LEGACY_BACKUP_FAIL:-0}" ;;
+    esac ;;
+  rm) rm -rf "$FAKE/oneoff/${*: -1}" "$FAKE/legacy/${*: -1}" ;;
 esac
 exit 0
 EOF

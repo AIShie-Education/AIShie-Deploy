@@ -204,7 +204,7 @@ setup backup deployed
 aishie backup || fail "exit $?: $(cat "$FAKE/out")"
 day=$(date +%u)
 for s in core runtime; do
-  called "exec -T tenant pg_dump -U postgres -Fc aishie_$s" || fail "no dump of aishie_$s"
+  called "exec -T -u postgres tenant pg_dump -U postgres -Fc aishie_$s" || fail "no dump of aishie_$s"
   [ -s "$FAKE/backups/$s-daily-$day.dump" ] || fail "no $s-daily-$day.dump: $(ls "$FAKE/backups")"
 done
 [ "$(stat -c %a "$FAKE/backups/core-daily-$day.dump")" = 600 ] || fail "the backup is $(stat -c %a "$FAKE/backups/core-daily-$day.dump")"
