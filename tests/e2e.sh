@@ -515,7 +515,7 @@ check "Runtime reloads e2e-tutor on SIGHUP" wait_runtime_agent "$c1" e2e-tutor
 code=$(core_api POST /v1/auth/assertion "$student_session" '{"audience":"http://127.0.0.1/runtime"}' "$work/assertion.json")
 check "student obtains Core Ed25519 assertion for http://127.0.0.1/runtime" is "$code" 200
 assertion=$(jq -r '.assertion' "$work/assertion.json")
-[ -n "$assertion" ] && [ "$assertion" != null ] || { echo "e2e: missing assertion" >&2; exit 1; }
+if [ -z "$assertion" ] || [ "$assertion" = null ]; then echo "e2e: missing assertion" >&2; exit 1; fi
 
 # Verify /runtime/api/* rejects cookie-only auth (Nginx strips Cookie: header).
 cookie_only_code=$(curl -sS -o /dev/null -w '%{http_code}' \
@@ -536,7 +536,7 @@ conv_code=$(curl -sS -o "$work/conv.json" -w '%{http_code}' \
   "${base}/runtime/api/v1/courses/${course_id}/conversations")
 check "POST /runtime/api/v1/courses/:id/conversations succeeds" is_200_or_201 "$conv_code"
 conv_id=$(jq -r '.conversation.id' "$work/conv.json")
-[ -n "$conv_id" ] && [ "$conv_id" != null ] || { echo "e2e: missing conversation.id" >&2; exit 1; }
+if [ -z "$conv_id" ] || [ "$conv_id" = null ]; then echo "e2e: missing conversation.id" >&2; exit 1; fi
 
 # Consume live conversation SSE stream via Nginx /runtime/api/*.
 : > "$work/sse.out"
