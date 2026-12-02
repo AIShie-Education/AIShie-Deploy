@@ -97,6 +97,7 @@ done
 grep -q '^STOPSIGNAL SIGTERM$' "$root/Dockerfile" || fail "Dockerfile must override postgres:18 STOPSIGNAL SIGINT with SIGTERM"
 grep -q '^ENTRYPOINT \["/init"\]$' "$root/Dockerfile" || fail "Dockerfile must set ENTRYPOINT [\"/init\"]"
 grep -q '^CMD \[\]$' "$root/Dockerfile" || fail "Dockerfile must reset postgres:18 CMD to []"
+grep -q '^ARG TARGETARCH$' "$root/Dockerfile" || fail "Dockerfile must declare ARG TARGETARCH without a default value"
 
 # 3. Docker Compose & Caddyfile validation (required in CI; skipped locally if docker absent)
 if ! command -v docker >/dev/null 2>&1; then
