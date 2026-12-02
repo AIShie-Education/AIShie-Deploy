@@ -52,13 +52,21 @@ check() {
     passed=$((passed + 1))
   else
     echo "FAIL: $label" >&2
+    if [ -s "$work/proc_report.json" ]; then
+      jq -c '{targets: (.targets | map_values({pid, uid, keys})), listens}' "$work/proc_report.json" >&2 || true
+    fi
     docker logs "$c1" >&2 || true
     docker logs "$c2" >&2 2>/dev/null || true
     exit 1
   fi
 }
 
-is() { [ "$1" = "$2" ]; }
+is() {
+  if [ "$1" != "$2" ]; then
+    echo "  got: «$1», expected: «$2»" >&2
+    return 1
+  fi
+}
 is_200_or_201() { [ "$1" = 200 ] || [ "$1" = 201 ]; }
 has() { grep -qF -- "$1" "$2"; }
 not_has() { ! grep -qF -- "$1" "$2"; }
@@ -98,12 +106,24 @@ wait_runtime_agent() {
   local cid=$1 aid=$2
   for _ in $(seq 1 30); do
     if docker exec "$cid" curl -fsS --noproxy "*" http://127.0.0.1:9090/status \
-      | jq -e --arg id "$aid" '.agents[]? | select(.id == $id)' >/dev/null 2>&1; then
+      | jq -e --arg id "$aid" '.agents[]? | select(.agent_id == $id)' >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
   done
   return 1
+}
+
+core_pid_of() {
+  docker exec "$1" /usr/local/bin/node -e '
+const fs = require("fs");
+for (const e of fs.readdirSync("/proc")) {
+  if (!/^\d+$/.test(e)) continue;
+  try {
+    const cmd = fs.readFileSync(`/proc/${e}/cmdline`, "utf8").split("\0")[0] || "";
+    if (cmd.split("/").pop() === "aishie-core") { console.log(e); break; }
+  } catch {}
+}'
 }
 
 check_sse_events() {
@@ -176,6 +196,7 @@ docker volume create "$vol_config" >/dev/null
 
 docker run -d --name "$c1" \
   -p "127.0.0.1:${port}:80" \
+  --cap-add=SYS_PTRACE \
   -e PUBLIC_URL=http://127.0.0.1 \
   -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
   -e SHUTDOWN_GRACE=5s \
@@ -214,12 +235,14 @@ for (const entry of fs.readdirSync("/proc")) {
     const status = fs.readFileSync(`/proc/${entry}/status`, "utf8");
     const uidLine = status.split("\n").find((l) => l.startsWith("Uid:"));
     const uid = uidLine ? uidLine.trim().split(/\s+/)[1] : "";
-    const envRaw = fs.readFileSync(`/proc/${entry}/environ`, "utf8");
     const envObj = {};
-    for (const kv of envRaw.split("\0")) {
-      const idx = kv.indexOf("=");
-      if (idx > 0) envObj[kv.slice(0, idx)] = kv.slice(idx + 1);
-    }
+    try {
+      const envRaw = fs.readFileSync(`/proc/${entry}/environ`, "utf8");
+      for (const kv of envRaw.split("\0")) {
+        const idx = kv.indexOf("=");
+        if (idx > 0) envObj[kv.slice(0, idx)] = kv.slice(idx + 1);
+      }
+    } catch {}
     targets[exe] = { pid: entry, uid, keys: Object.keys(envObj), env: envObj };
   } catch {}
 }
@@ -340,7 +363,7 @@ check "GET /version.json returns no-cache JSON" \
 curl -fsS -D "$work/spa.hdr" -H "$host_hdr" "${base}/courses/e2e-spa-fallback" -o "$work/spa.html"
 check "SPA non-asset route falls back to index.html with no-cache" cmp -s "$work/root.html" "$work/spa.html"
 
-asset_file=$(docker exec "$c1" sh -c 'ls -1 /usr/share/nginx/html/assets | head -n 1')
+asset_file=$(docker exec "$c1" sh -c 'find /usr/share/nginx/html/assets -type f | head -n 1 | sed "s|^/usr/share/nginx/html/assets/||"')
 [ -n "$asset_file" ] || { echo "e2e: no file in /usr/share/nginx/html/assets" >&2; exit 1; }
 curl -fsS -D "$work/asset.hdr" -H "$host_hdr" "${base}/assets/${asset_file}" -o /dev/null
 check "GET /assets/* sets immutable Cache-Control and CSP" check_asset_headers "$work/asset.hdr"
@@ -366,9 +389,17 @@ echo "== Step 5: Live bootstrap, MCP streaming, and Runtime SSE chat with mock m
 admin_pw="E2e-Root-Password-${suffix}!"
 student_pw="E2e-Student-Password-${suffix}!"
 
+old_core_pid=$(core_pid_of "$c1")
 printf '%s\n' "$admin_pw" | docker exec -i "$c1" /usr/local/bin/aishie-ctl core bootstrap \
   --name "E2E Root" --email "root@e2e.test" --password-stdin > "$work/bootstrap.out"
 docker exec "$c1" s6-svc -r /run/service/core
+for _ in $(seq 1 30); do
+  new_core_pid=$(core_pid_of "$c1")
+  if [ -n "$new_core_pid" ] && [ "$new_core_pid" != "$old_core_pid" ]; then
+    break
+  fi
+  sleep 0.5
+done
 check "Core restarts healthy after bootstrap" wait_healthy "$c1"
 
 login_code=$(curl -sS -D "$work/login.hdr" -o "$work/login.json" -w '%{http_code}' \
@@ -487,21 +518,22 @@ check "Runtime agent delegated as course_tutor" is "$code" 200
 cat > "$work/tutor.yaml" <<YAML
 agent:
   id: e2e-tutor
-core:
-  base_url: "http://127.0.0.1"
-  transport: mcp
-  agent_id: "${rt_agent_id}"
-model:
-  adapter: openai_chat
-  provider: openai_compatible
-  model: e2e-model
-  base_url: "http://127.0.0.1:19999/v1"
-  key_ref: "secret://mock/key"
-  params:
-    max_output_tokens: 1000
-tools:
-  mode: derived
-  writes: false
+  display_name: E2E Runtime Tutor
+  core:
+    base_url: "http://127.0.0.1"
+    transport: mcp
+    agent_id: "${rt_agent_id}"
+  model:
+    adapter: openai_chat
+    provider: openai_compatible
+    model: e2e-model
+    base_url: "http://127.0.0.1:19999/v1"
+    key_ref: "secret://mock/key"
+    params:
+      max_output_tokens: 1000
+  tools:
+    mode: derived
+    writes: false
 YAML
 docker cp "$work/tutor.yaml" "$c1:/tmp/tutor.yaml"
 docker exec "$c1" install -g 65532 -m 640 /tmp/tutor.yaml /config/tutor.yaml
@@ -592,6 +624,7 @@ check "shutdown order runs nginx -> core & runtime -> postgres" \
 
 docker run -d --name "$c2" \
   -p "127.0.0.1:${port}:80" \
+  --cap-add=SYS_PTRACE \
   -e PUBLIC_URL=http://127.0.0.1 \
   -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
   -e SHUTDOWN_GRACE=5s \

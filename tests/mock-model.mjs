@@ -76,12 +76,23 @@ async function handleChatCompletions(req, res) {
 
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const model = typeof body.model === 'string' && body.model ? body.model : 'e2e-model';
-  const stream = body.stream !== false;
+  const stream = body.stream === true;
   const created = Math.floor(Date.now() / 1000);
 
   if (!stream) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'mock-model expects stream=true' } }));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-probe',
+      object: 'chat.completion',
+      created,
+      model,
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: 'OK' },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 6, completion_tokens: 1, total_tokens: 7 },
+    }));
     return;
   }
 
