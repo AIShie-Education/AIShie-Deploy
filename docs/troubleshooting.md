@@ -12,8 +12,7 @@ happened:
   step (the migrations', the health checks', the new version's last log
   lines).
 
-`aishie logs SERVICE` shows a service's own log (`core`, `runtime`, `web`,
-`caddy`, `postgres`).
+`aishie logs SERVICE` shows a service's own log (`tenant` or `caddy`).
 
 Whatever went wrong, the rule of a deploy holds: up to the moment the
 service is recreated, the version that ran goes on running, and the run
@@ -100,11 +99,10 @@ The log says `not healthy within 60 seconds`, then one of four things:
   started stays. Read the journal, fix what it names, then
   `aishie-update --retry SERVICE`.
 
-What each checks: Core's `/healthz` on 127.0.0.1:8080 must answer status
-`ok` with the version and commit the image's `version` prints (it answers
-503 while its database cannot be reached or its schema is behind); the
-runtime's on 127.0.0.1:9090 the same; the web's `/version.json` on
-127.0.0.1:8081 the commit of the image's revision label.
+What `tenant` checks on `127.0.0.1:8080`: Core's `/healthz` must answer status
+`ok` with Core's commit (it answers 503 while PostgreSQL cannot be reached or its
+schema is behind); `/runtime/api/v1/info` must report `aishie-runtime` and the
+runtime's commit; and `/version.json` must report the frontend commit.
 
 ## Core is refused: its migrations stop before 0027
 

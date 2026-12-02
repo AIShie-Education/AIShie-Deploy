@@ -1,408 +1,629 @@
 #!/usr/bin/env bash
-# The whole stack, for real: setup-server.sh on this machine with the images
-# the channels name, then what a person, the operator and the runtime see,
-# through Caddy. It sets the machine up as an AIshie server, as root, and
-# leaves it so: run it only where that can be thrown away, as CI's end to
-# end does (.github/workflows/ci.yml, which runs it on a fresh runner):
+# End-to-end verification of the single-tenant All-in-One AIshie container:
 #
-#   sudo tests/e2e.sh
+#   tests/e2e.sh [IMAGE]
 #
-# The server is named E2E_HOST, aishie.internal by default: a name that can
-# have no public certificate, so Caddy serves it from its own local
-# authority, as it would localhost. Unlike localhost, it means the same
-# thing inside a container as outside, so the runtime's way to Core, through
-# Caddy's alias on the stack's network, can be checked too. This machine
-# reaches it on 127.0.0.1 (curl --resolve), as a browser would reach the
-# server's public address.
-#
-# The images are the channels' :edge from ghcr.io, public packages, pulled
-# with no login, as a server pulls them. AISHIE_REGISTRY and the AISHIE_
-# paths move things as they do for setup-server.sh, for a run against a
-# registry of one's own (logged in to beforehand, if it needs it).
+# Verifies:
+#   1. Cold boot, s6-overlay supervision, non-root service UIDs, loopback-only internals
+#   2. PostgreSQL 18 dual-database/role isolation + /proc/<pid>/environ secret scoping
+#   3. First-boot agent_runtime service credential issuance & file permissions
+#   4. Nginx :80 routing, FRAME_ANCESTORS CSP, cache headers, Cookie stripping, :9090 hidden
+#   5. Live admin bootstrap, OAuth well-known metadata, MCP tool streaming, and Runtime SSE chat
+#   6. Graceful shutdown ordering (nginx -> core & runtime -> postgres) & warm volume restart
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/.." && pwd)
-name=${E2E_HOST:-aishie.internal}
-REGISTRY=${AISHIE_REGISTRY:-ghcr.io/aishie-education}
-ETC=${AISHIE_ETC:-/etc/aishie}
-STATE=${AISHIE_STATE:-/var/lib/aishie}
-APP=${AISHIE_APP:-/opt/aishie}
-BIN=${AISHIE_BIN:-/usr/local/bin}
-BACKUPS=${AISHIE_BACKUPS:-/var/backups/aishie}
-LOG_FILE=${AISHIE_LOG_FILE:-/var/log/aishie-update.log}
-# The curl that asks from inside the runtime's network namespace.
-CURL_IMAGE=curlimages/curl:8.16.0@sha256:463eaf6072688fe96ac64fa623fe73e1dbe25d8ad6c34404a669ad3ce1f104b6
+IMAGE=${1:-aishie-tenant:ci}
+MOCK_MODEL="$here/mock-model.mjs"
+
+for cmd in docker curl jq; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "e2e: missing required command: $cmd" >&2
+    exit 1
+  }
+done
+[ -f "$MOCK_MODEL" ] || {
+  echo "e2e: missing mock model server at $MOCK_MODEL" >&2
+  exit 1
+}
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-failed=0
-ok() { echo "ok - $*"; }
-fail() { echo "FAIL - $*" >&2; failed=1; }
-check() { # check DESCRIPTION COMMAND...: ok when the command succeeds
-  local what=$1
+suffix="$$"
+c1="aishie-e2e-cold-$suffix"
+c2="aishie-e2e-warm-$suffix"
+vol_pg="aishie-e2e-pg-$suffix"
+vol_data="aishie-e2e-data-$suffix"
+vol_secrets="aishie-e2e-secrets-$suffix"
+vol_config="aishie-e2e-config-$suffix"
+
+cleanup() {
+  docker rm -f "$c1" "$c2" >/dev/null 2>&1 || true
+  docker volume rm -f "$vol_pg" "$vol_data" "$vol_secrets" "$vol_config" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+passed=0
+check() {
+  local label=$1
   shift
-  if "$@"; then ok "$what"; else fail "$what"; fi
-}
-is() { [ "$1" = "$2" ] || { echo "  got: ${1:-(nothing)}; want: $2" >&2; return 1; }; }
-# shellcheck disable=SC2053 # $2 is a pattern
-like() { [[ $1 == $2 ]] || { echo "  got: ${1:-(nothing)}; want: $2" >&2; return 1; }; }
-die() { echo "e2e: $*" >&2; exit 1; }
-in_actions() { [ "${GITHUB_ACTIONS:-}" = true ]; }
-aishie() { "$BIN/aishie" "$@"; }
-
-# What happened, when something did not go as it should.
-diagnose() {
-  echo "# aishie-update --status" >&2
-  "$BIN/aishie-update" --status >&2 2>&1 || true
-  echo "# $LOG_FILE" >&2
-  cat "$LOG_FILE" >&2 2>/dev/null || true
-  echo "# aishie ps" >&2
-  aishie ps -a >&2 2>&1 || true
-  echo "# the stack's logs" >&2
-  aishie compose logs --no-color --tail 60 >&2 2>&1 || true
-}
-
-[ "$(id -u)" = 0 ] || die "run it as root (sudo tests/e2e.sh), on a machine that can be thrown away: it sets it up as a server"
-
-# The images, first: a package that is not public (any more) is the one
-# failure that needs a person, once, so it is said plainly.
-echo "# the images of $REGISTRY"
-denied=
-for pkg in aishie-core aishie-agent-runtime aishie-frontend; do
-  img=$REGISTRY/$pkg:edge
-  if docker pull -q "$img" >/dev/null 2>"$work/pull.err"; then
-    ok "can pull $img"
-    continue
-  fi
-  cat "$work/pull.err" >&2
-  denied=1
-  if in_actions && [ "${REGISTRY%%/*}" = ghcr.io ]; then
-    echo "::error::Could not pull $img. Servers pull it with no login, so the package must be public: an owner of the AIShie-Education organization (or an admin of the package) makes it so at https://github.com/orgs/AIShie-Education/packages/container/$pkg/settings → Danger Zone → Change visibility → Public. (If the error above is not denied, unauthorized or not found, GHCR may be having trouble: re-run the job.)"
+  if "$@"; then
+    echo "ok: $label"
+    passed=$((passed + 1))
   else
-    echo "e2e: could not pull $img: if the error above is denied or unauthorized, an old login to ${REGISTRY%%/*} is sent with the pull (docker logout ${REGISTRY%%/*}), or the package is not public; docs/troubleshooting.md, An image cannot be pulled" >&2
+    echo "FAIL: $label" >&2
+    docker logs "$c1" >&2 || true
+    docker logs "$c2" >&2 2>/dev/null || true
+    exit 1
   fi
-done
-[ -z "$denied" ] || exit 1
+}
 
-# The server, set up as a person would set it up, with Core's files on its
-# disk: said, so that a run at a terminal is not asked. What it prints is
-# kept, to show that no secret is in it.
-echo "# setup-server.sh $name edge --storage fs"
-if ! sh "$root/setup-server.sh" "$name" edge --storage fs 2>&1 | tee "$work/setup.out"; then
-  diagnose
-  die "setup-server.sh failed (above)"
+is() { [ "$1" = "$2" ]; }
+is_200_or_201() { [ "$1" = 200 ] || [ "$1" = 201 ]; }
+has() { grep -qF -- "$1" "$2"; }
+not_has() { ! grep -qF -- "$1" "$2"; }
+jq_e() { jq -e "$@" >/dev/null; }
+jq_str() { jq -e "$1" >/dev/null <<<"$2"; }
+not_docker_port() { ! docker port "$1" "$2" >/dev/null 2>&1; }
+check_status_json() { [ "$1" = 200 ] && jq -e '.' "$2" >/dev/null; }
+
+check_root_headers_and_body() {
+  grep -qi "^Cache-Control: no-cache" "$1" &&
+    grep -qiF "frame-ancestors 'self' https://lms.e2e.example" "$1" &&
+    grep -qi "X-Content-Type-Options: nosniff" "$1" &&
+    grep -qi "<html" "$2"
+}
+
+check_version_headers_and_json() {
+  grep -qi "^Cache-Control: no-cache" "$1" &&
+    jq -e ".version != null" "$2" >/dev/null
+}
+
+check_asset_headers() {
+  grep -qi "^Cache-Control: .*immutable" "$1" &&
+    grep -qiF "frame-ancestors 'self' https://lms.e2e.example" "$1"
+}
+
+wait_mock_model() {
+  for _ in $(seq 1 20); do
+    if docker exec "$1" curl -fsS --noproxy "*" http://127.0.0.1:19999/healthz >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+wait_runtime_agent() {
+  local cid=$1 aid=$2
+  for _ in $(seq 1 30); do
+    if docker exec "$cid" curl -fsS --noproxy "*" http://127.0.0.1:9090/status \
+      | jq -e --arg id "$aid" '.agents[]? | select(.id == $id)' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+check_sse_events() {
+  [ "$1" = 1 ] && grep -q "event: draft" "$2" && grep -q "event: message" "$2"
+}
+
+check_shutdown_order() {
+  [ "$1" -lt "$2" ] && [ "$1" -lt "$3" ] && [ "$2" -lt "$4" ] && [ "$3" -lt "$4" ]
+}
+
+check_warm_course() {
+  [ "$1" = 200 ] && grep -qF "$2" "$3"
+}
+
+pick_port() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+  else
+    echo 18080
+  fi
+}
+
+port=$(pick_port)
+base="http://127.0.0.1:${port}"
+host_hdr="Host: 127.0.0.1"
+idem_seq=0
+next_idem() {
+  idem_seq=$((idem_seq + 1))
+  printf 'e2e-idem-%s-%s' "$suffix" "$idem_seq"
+}
+
+wait_healthy() {
+  local name=$1
+  for _ in $(seq 1 90); do
+    if docker exec "$name" /usr/local/bin/aishie-healthcheck >/dev/null 2>&1 \
+      && curl -fsS -H "$host_hdr" "${base}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+core_api() {
+  local method=$1 path=$2 cookie=${3:-} body=${4:-} out=$5
+  local -a opts=(-sS -o "$out" -w '%{http_code}' -H "$host_hdr")
+  if [ -n "$cookie" ]; then
+    opts+=(-H "Cookie: ais_session=${cookie}")
+  fi
+  if [ "$method" != GET ] && [ "$method" != HEAD ]; then
+    opts+=(-X "$method" -H 'Content-Type: application/json' -H "Idempotency-Key: $(next_idem)" -d "${body:-{}}")
+  fi
+  curl "${opts[@]}" "${base}${path}"
+}
+
+parse_mcp_json() {
+  local file=$1
+  if grep -q '^data:' "$file"; then
+    grep '^data:' "$file" | sed 's/^data:[[:space:]]*//' | jq -c -s '.[0]'
+  else
+    jq -c '.' "$file"
+  fi
+}
+
+echo "== Step 1: Cold boot, ports, s6 supervision, UIDs, loopback bindings"
+docker volume create "$vol_pg" >/dev/null
+docker volume create "$vol_data" >/dev/null
+docker volume create "$vol_secrets" >/dev/null
+docker volume create "$vol_config" >/dev/null
+
+docker run -d --name "$c1" \
+  -p "127.0.0.1:${port}:80" \
+  -e PUBLIC_URL=http://127.0.0.1 \
+  -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
+  -e SHUTDOWN_GRACE=5s \
+  -e AISHIE_SECRET_MOCK_KEY=e2e-mock-key \
+  -v "$vol_pg:/var/lib/postgresql" \
+  -v "$vol_data:/data" \
+  -v "$vol_secrets:/secrets" \
+  -v "$vol_config:/config" \
+  "$IMAGE" >/dev/null
+
+check "cold boot completes and healthcheck passes" wait_healthy "$c1"
+
+pub_ports=$(docker port "$c1")
+check "only container port 80 is published on loopback" grep -qxF "80/tcp -> 127.0.0.1:${port}" <<<"$pub_ports"
+for hidden_port in 5432 8080 9090 9091; do
+  check "container port ${hidden_port} is not published" not_docker_port "$c1" "$hidden_port"
+done
+
+ctl_ver=$(docker exec "$c1" /usr/local/bin/aishie-ctl version)
+check "aishie-ctl version reports core, runtime, and web JSON" \
+  jq_str '.core.version != "" and .runtime.version != "" and .web.version != ""' "$ctl_ver"
+
+# Verify UIDs and loopback-only listening sockets via /proc using node (no procps/ss needed).
+proc_report=$(docker exec "$c1" /usr/local/bin/node -e '
+const fs = require("fs");
+const targets = {};
+for (const entry of fs.readdirSync("/proc")) {
+  if (!/^\d+$/.test(entry)) continue;
+  try {
+    const rawCmd = fs.readFileSync(`/proc/${entry}/cmdline`);
+    const argv = rawCmd.toString("utf8").split("\0").filter(Boolean);
+    if (!argv.length) continue;
+    const exe = argv[0].split("/").pop();
+    if (!["postgres", "aishie-core", "aishie-agent-runtime", "nginx"].includes(exe)) continue;
+    if (targets[exe]) continue;
+    const status = fs.readFileSync(`/proc/${entry}/status`, "utf8");
+    const uidLine = status.split("\n").find((l) => l.startsWith("Uid:"));
+    const uid = uidLine ? uidLine.trim().split(/\s+/)[1] : "";
+    const envRaw = fs.readFileSync(`/proc/${entry}/environ`, "utf8");
+    const envObj = {};
+    for (const kv of envRaw.split("\0")) {
+      const idx = kv.indexOf("=");
+      if (idx > 0) envObj[kv.slice(0, idx)] = kv.slice(idx + 1);
+    }
+    targets[exe] = { pid: entry, uid, keys: Object.keys(envObj), env: envObj };
+  } catch {}
+}
+const listens = [];
+for (const proto of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+  if (!fs.existsSync(proto)) continue;
+  const lines = fs.readFileSync(proto, "utf8").trim().split("\n").slice(1);
+  for (const line of lines) {
+    const cols = line.trim().split(/\s+/);
+    if (cols[3] !== "0A") continue;
+    const [ipHex, portHex] = cols[1].split(":");
+    const p = parseInt(portHex, 16);
+    const loop4 = ipHex === "0100007F";
+    const loop6 = ipHex === "00000000000000000000000001000000";
+    listens.push({ port: p, loopback: loop4 || loop6, proto });
+  }
+}
+console.log(JSON.stringify({ targets, listens }));
+')
+printf '%s\n' "$proc_report" > "$work/proc_report.json"
+
+check "aishie-core runs as UID 65532" is "$(jq -r '.targets["aishie-core"].uid' "$work/proc_report.json")" 65532
+check "aishie-agent-runtime runs as UID 65532" is "$(jq -r '.targets["aishie-agent-runtime"].uid' "$work/proc_report.json")" 65532
+check "postgres runs as non-root UID" test "$(jq -r '.targets["postgres"].uid' "$work/proc_report.json")" != 0
+
+for internal_p in 5432 8080 9090 9091; do
+  # shellcheck disable=SC2016 # $p is a jq variable inside single quotes
+  check "port ${internal_p} listens only on loopback inside container" jq_e \
+    --argjson p "$internal_p" '([.listens[] | select(.port == $p)] | length) > 0 and all(.listens[] | select(.port == $p); .loopback == true)' \
+    "$work/proc_report.json"
+done
+check "port 80 listens inside container" jq_e 'any(.listens[]; .port == 80)' "$work/proc_report.json"
+
+echo "== Step 2: Dual-DB isolation & /proc/<pid>/environ secret scoping"
+check "Core process environ sets expected single-tenant vars" jq_e '
+  .targets["aishie-core"].env.TRUSTED_PROXIES == "127.0.0.1/32" and
+  .targets["aishie-core"].env.RUNTIME_URL == "http://127.0.0.1:9091/runtime" and
+  (.targets["aishie-core"].env.DATABASE_URL | test("^postgres://aishie_core:.*@127\\.0\\.0\\.1:5432/aishie_core"))
+' "$work/proc_report.json"
+
+check "Runtime process environ sets expected single-tenant vars" jq_e '
+  .targets["aishie-agent-runtime"].env.API_TRUSTED_PROXIES == "127.0.0.1/32" and
+  .targets["aishie-agent-runtime"].env.KMS_KEY_ID == "local:/secrets/kek/v1" and
+  (.targets["aishie-agent-runtime"].env.DATABASE_URL | test("^postgres://aishie_runtime:.*@127\\.0\\.0\\.1:5432/aishie_runtime"))
+' "$work/proc_report.json"
+
+check "Core environ excludes PostgreSQL superuser and Runtime-only secrets" jq_e '
+  (.targets["aishie-core"].keys | index("POSTGRES_PASSWORD") == null) and
+  (.targets["aishie-core"].keys | index("AISHIE_CORE_DB_PASSWORD") == null) and
+  (.targets["aishie-core"].keys | index("AISHIE_RUNTIME_DB_PASSWORD") == null) and
+  (.targets["aishie-core"].keys | index("KMS_KEY_ID") == null) and
+  (.targets["aishie-core"].keys | index("CORE_SERVICE_CREDENTIAL") == null) and
+  (.targets["aishie-core"].keys | index("AISHIE_SECRET_MOCK_KEY") == null)
+' "$work/proc_report.json"
+
+check "Runtime environ excludes PostgreSQL superuser and Core-only secrets" jq_e '
+  (.targets["aishie-agent-runtime"].keys | index("POSTGRES_PASSWORD") == null) and
+  (.targets["aishie-agent-runtime"].keys | index("AISHIE_CORE_DB_PASSWORD") == null) and
+  (.targets["aishie-agent-runtime"].keys | index("AISHIE_RUNTIME_DB_PASSWORD") == null) and
+  (.targets["aishie-agent-runtime"].keys | index("SIGNING_KEY") == null) and
+  (.targets["aishie-agent-runtime"].keys | index("SECRETS_KEY") == null)
+' "$work/proc_report.json"
+
+check "Postgres environ excludes Core and Runtime application secrets" jq_e '
+  (.targets["postgres"].keys | index("SIGNING_KEY") == null) and
+  (.targets["postgres"].keys | index("SECRETS_KEY") == null) and
+  (.targets["postgres"].keys | index("CORE_SERVICE_CREDENTIAL") == null) and
+  (.targets["postgres"].keys | index("AISHIE_SECRET_MOCK_KEY") == null)
+' "$work/proc_report.json"
+
+db_check=$(docker exec "$c1" sh -eu -c '
+  . /run/aishie/postgres.env
+  test -n "$AISHIE_CORE_DB_PASSWORD"
+  test -n "$AISHIE_RUNTIME_DB_PASSWORD"
+  test "$AISHIE_CORE_DB_PASSWORD" != "$AISHIE_RUNTIME_DB_PASSWORD"
+
+  PGPASSWORD="$AISHIE_CORE_DB_PASSWORD" psql -h 127.0.0.1 -U aishie_core -d aishie_core -tAc "SELECT count(*) FROM schema_migrations;" >/dev/null
+  PGPASSWORD="$AISHIE_RUNTIME_DB_PASSWORD" psql -h 127.0.0.1 -U aishie_runtime -d aishie_runtime -tAc "SELECT count(*) FROM schema_migrations;" >/dev/null
+
+  if PGPASSWORD="$AISHIE_CORE_DB_PASSWORD" psql -h 127.0.0.1 -U aishie_core -d aishie_runtime -c "SELECT 1;" >/dev/null 2>&1; then
+    echo "cross-db core->runtime succeeded" >&2
+    exit 1
+  fi
+  if PGPASSWORD="$AISHIE_RUNTIME_DB_PASSWORD" psql -h 127.0.0.1 -U aishie_runtime -d aishie_core -c "SELECT 1;" >/dev/null 2>&1; then
+    echo "cross-db runtime->core succeeded" >&2
+    exit 1
+  fi
+  echo isolated
+')
+check "dual-database ownership and cross-database denial work over loopback TCP" is "$db_check" isolated
+
+echo "== Step 3: Automatic agent_runtime credential & KMS KEK permissions"
+cred_meta=$(docker exec "$c1" sh -eu -c '
+  stat -c "%a %u:%g" /secrets/core/agent_runtime
+  grep -Eqx "aissvc_[A-Za-z0-9_-]+" /secrets/core/agent_runtime
+  wc -l < /secrets/core/agent_runtime
+')
+check "agent_runtime credential has 0600 65532:65532 and single aissvc_ line" is "$(printf '%s' "$cred_meta" | tr '\n' ' ' | sed 's/ *$//')" "600 65532:65532 1"
+
+kek_meta=$(docker exec "$c1" sh -eu -c '
+  printf "%s %s\n" "$(stat -c "%a %u:%g" /secrets/kek/v1)" "$(base64 -d /secrets/kek/v1 | wc -c)"
+')
+check "kek/v1 has 0640 root:65532 and decodes to 32 bytes" is "$kek_meta" "640 root:65532 32"
+cred_sha_before=$(docker exec "$c1" sha256sum /secrets/core/agent_runtime | cut -d ' ' -f 1)
+
+echo "== Step 4: Nginx routing, CSP frame-ancestors, cache headers, :9090 hidden"
+check "Nginx config includes proxy_set_header Cookie \"\"; on /runtime/api/" \
+  docker exec "$c1" grep -qF 'proxy_set_header Cookie "";' /etc/nginx/nginx.conf
+
+curl -fsS -D "$work/root.hdr" -H "$host_hdr" "${base}/" -o "$work/root.html"
+check "GET / returns index.html with no-cache and FRAME_ANCESTORS CSP" \
+  check_root_headers_and_body "$work/root.hdr" "$work/root.html"
+
+curl -fsS -D "$work/ver.hdr" -H "$host_hdr" "${base}/version.json" -o "$work/version.json"
+check "GET /version.json returns no-cache JSON" \
+  check_version_headers_and_json "$work/ver.hdr" "$work/version.json"
+
+curl -fsS -D "$work/spa.hdr" -H "$host_hdr" "${base}/courses/e2e-spa-fallback" -o "$work/spa.html"
+check "SPA non-asset route falls back to index.html with no-cache" cmp -s "$work/root.html" "$work/spa.html"
+
+asset_file=$(docker exec "$c1" sh -c 'ls -1 /usr/share/nginx/html/assets | head -n 1')
+[ -n "$asset_file" ] || { echo "e2e: no file in /usr/share/nginx/html/assets" >&2; exit 1; }
+curl -fsS -D "$work/asset.hdr" -H "$host_hdr" "${base}/assets/${asset_file}" -o /dev/null
+check "GET /assets/* sets immutable Cache-Control and CSP" check_asset_headers "$work/asset.hdr"
+
+miss_code=$(curl -sS -o /dev/null -w '%{http_code}' -H "$host_hdr" "${base}/assets/missing-e2e-bundle.js")
+check "missing /assets/* returns 404 (not SPA fallback)" is "$miss_code" 404
+
+for wk in oauth-authorization-server oauth-protected-resource; do
+  wk_code=$(curl -sS -H "$host_hdr" -o "$work/wk-${wk}.json" -w '%{http_code}' "${base}/.well-known/${wk}")
+  check "GET /.well-known/${wk} returns 200 JSON from Core" check_status_json "$wk_code" "$work/wk-${wk}.json"
+done
+
+rt_info_code=$(curl -sS -H "$host_hdr" -o "$work/rt-info.json" -w '%{http_code}' "${base}/runtime/api/v1/info")
+check "GET /runtime/api/v1/info returns 200 JSON from Runtime :9091" check_status_json "$rt_info_code" "$work/rt-info.json"
+
+internal_status=$(docker exec "$c1" curl -fsS --noproxy '*' http://127.0.0.1:9090/status)
+check "Runtime internal :9090/status responds on container loopback" jq_str '.agents != null' "$internal_status"
+
+curl -sS -H "$host_hdr" -o "$work/pub-status.out" "${base}/status"
+check "Nginx :80 /status never exposes Runtime :9090 worker JSON" not_has '"worker"' "$work/pub-status.out"
+
+echo "== Step 5: Live bootstrap, MCP streaming, and Runtime SSE chat with mock model"
+admin_pw="E2e-Root-Password-${suffix}!"
+student_pw="E2e-Student-Password-${suffix}!"
+
+printf '%s\n' "$admin_pw" | docker exec -i "$c1" /usr/local/bin/aishie-ctl core bootstrap \
+  --name "E2E Root" --email "root@e2e.test" --password-stdin > "$work/bootstrap.out"
+docker exec "$c1" s6-svc -r /run/service/core
+check "Core restarts healthy after bootstrap" wait_healthy "$c1"
+
+login_code=$(curl -sS -D "$work/login.hdr" -o "$work/login.json" -w '%{http_code}' \
+  -H "$host_hdr" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
+  "${base}/v1/auth/login")
+check "root admin signs in via Nginx" is "$login_code" 200
+admin_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/login.hdr")
+[ -n "$admin_session" ] || { echo "e2e: empty ais_session cookie" >&2; exit 1; }
+
+code=$(core_api POST /v1/terms "$admin_session" '{"name":"2026 Fall","starts_on":"2026-09-01","ends_on":"2026-12-31"}' "$work/term.json")
+check "POST /v1/terms succeeds" is "$code" 200
+term_id=$(jq -r '.result.id' "$work/term.json")
+
+code=$(core_api POST /v1/departments "$admin_session" '{"name":"Computer Science"}' "$work/dept.json")
+check "POST /v1/departments succeeds" is "$code" 200
+dept_id=$(jq -r '.result.id' "$work/dept.json")
+
+code=$(core_api POST /v1/courses "$admin_session" \
+  "{\"dept_id\":\"${dept_id}\",\"term_id\":\"${term_id}\",\"code\":\"CS101\",\"section\":\"A\",\"title\":\"Algorithms E2E\"}" \
+  "$work/course.json")
+check "POST /v1/courses succeeds" is "$code" 200
+course_id=$(jq -r '.result.course_id' "$work/course.json")
+
+code=$(core_api POST "/v1/courses/${course_id}/activate" "$admin_session" '{}' "$work/act.json")
+check "POST /v1/courses/:id/activate succeeds" is "$code" 200
+
+code=$(core_api POST "/v1/courses/${course_id}/documents" "$admin_session" \
+  '{"kind":"material","title":"Week 3: Quicksort","body_md":"# Quicksort\n\nQuicksort chooses a pivot before partitioning."}' \
+  "$work/doc.json")
+check "POST /v1/courses/:id/documents succeeds" is "$code" 200
+doc_id=$(jq -r '.result.document_id' "$work/doc.json")
+
+code=$(core_api POST "/v1/courses/${course_id}/documents/${doc_id}/publish" "$admin_session" '{}' "$work/pub.json")
+check "POST /v1/courses/:id/documents/:doc/publish succeeds" is "$code" 200
+
+code=$(core_api POST /v1/actors "$admin_session" \
+  '{"kind":"human","display_name":"E2E Student","email":"student@e2e.test"}' "$work/student.json")
+check "POST /v1/actors creates student" is "$code" 200
+student_id=$(jq -r '.result.actor_id' "$work/student.json")
+
+code=$(core_api POST "/v1/actors/${student_id}/invite" "$admin_session" '{}' "$work/invite.json")
+check "POST /v1/actors/:id/invite creates invite token" is "$code" 200
+invite_tok=$(jq -r '.result.token' "$work/invite.json")
+
+code=$(core_api POST /v1/auth/invite "" "{\"token\":\"${invite_tok}\",\"password\":\"${student_pw}\"}" "$work/accept.json")
+check "POST /v1/auth/invite sets student password" is "$code" 200
+
+s_login_code=$(curl -sS -D "$work/slogin.hdr" -o "$work/slogin.json" -w '%{http_code}' \
+  -H "$host_hdr" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"student@e2e.test\",\"password\":\"${student_pw}\"}" \
+  "${base}/v1/auth/login")
+check "student signs in via Nginx" is "$s_login_code" 200
+student_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/slogin.hdr")
+[ -n "$student_session" ] || { echo "e2e: empty student ais_session cookie" >&2; exit 1; }
+
+code=$(core_api POST "/v1/courses/${course_id}/members" "$admin_session" \
+  "{\"actor_id\":\"${student_id}\",\"preset\":\"student\"}" "$work/enroll.json")
+check "student enrolled in course" is "$code" 200
+
+# MCP agent through Nginx /mcp streaming endpoint.
+code=$(core_api POST /v1/me/agents "$admin_session" '{"display_name":"E2E MCP Bot","hosting":"mcp"}' "$work/mcp-agent.json")
+check "MCP agent created" is "$code" 200
+mcp_id=$(jq -r '.result.actor_id' "$work/mcp-agent.json")
+
+code=$(core_api POST "/v1/courses/${course_id}/delegates" "$admin_session" \
+  "{\"actor_id\":\"${mcp_id}\",\"preset\":\"course_tutor\"}" "$work/mcp-del.json")
+check "MCP agent delegated as course_tutor" is "$code" 200
+
+mcp_tok=$(docker exec "$c1" /usr/local/bin/aishie-ctl core token issue --actor "$mcp_id" --label e2e-mcp --days 1)
+[ -n "$mcp_tok" ] || { echo "e2e: empty MCP token" >&2; exit 1; }
+
+mcp_init_code=$(curl -sS -D "$work/mcp-init.hdr" -o "$work/mcp-init.raw" -w '%{http_code}' \
+  -H "$host_hdr" \
+  -H "Authorization: Bearer ${mcp_tok}" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"aishie-e2e","version":"1.0.0"}}}' \
+  "${base}/mcp")
+check "MCP initialize over Nginx /mcp returns 200" is "$mcp_init_code" 200
+mcp_init_json=$(parse_mcp_json "$work/mcp-init.raw")
+check "MCP initialize returns serverInfo and protocolVersion" \
+  jq_str '.result.protocolVersion != null and .result.serverInfo != null' "$mcp_init_json"
+
+mcp_sid=$(awk 'BEGIN{IGNORECASE=1} /^Mcp-Session-Id:/ { sub(/^[^:]*:[[:space:]]*/,""); gsub(/\r/,""); print; exit }' "$work/mcp-init.hdr")
+mcp_hdrs=(-H "$host_hdr" -H "Authorization: Bearer ${mcp_tok}" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+if [ -n "$mcp_sid" ]; then
+  mcp_hdrs+=(-H "Mcp-Session-Id: ${mcp_sid}")
 fi
 
-echo "# what runs"
-refs=$(grep -E '^[A-Z]+_REF=' "$STATE/images.env" || true)
-for pair in CORE_REF=aishie-core RUNTIME_REF=aishie-agent-runtime WEB_REF=aishie-frontend; do
-  check "${pair%%=*} is an image of $REGISTRY/${pair#*=}, by digest" \
-    like "$(sed -n "s/^${pair%%=*}=//p" <<< "$refs")" "$REGISTRY/${pair#*=}@sha256:????????????????????????????????????????????????????????????????"
-done
-check "the log has the three deploys" is "$(grep -c ': deployed ' "$LOG_FILE" || true)" 3
-has() { ls "$@" > /dev/null 2>&1; }
-check "a backup of each database was taken before its deploy" has "$BACKUPS"/core-deploy-*.dump "$BACKUPS"/runtime-deploy-*.dump
-"$BIN/aishie-update" --status > "$work/status"
-check "aishie-update --status names what each runs" is "$(grep -c '  running:     .*@sha256:' "$work/status")" 3
+curl -fsS -o /dev/null "${mcp_hdrs[@]}" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  "${base}/mcp"
 
-# Caddy's local authority, which signed the certificate for the name: the
-# one a browser here would be told to trust.
-echo "# through Caddy, https://$name"
+curl -fsS "${mcp_hdrs[@]}" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  "${base}/mcp" -o "$work/mcp-tools.raw"
+mcp_tools_json=$(parse_mcp_json "$work/mcp-tools.raw")
+check "MCP tools/list exposes course_materials_search and document_get" \
+  jq_str '[.result.tools[].name] | (index("course_materials_search") != null and index("document_get") != null)' \
+  "$mcp_tools_json"
+
+# Runtime + Node runner + mock model server inside container.
+docker cp "$MOCK_MODEL" "$c1:/tmp/mock-model.mjs"
+docker exec -d "$c1" /usr/local/bin/node /tmp/mock-model.mjs --port 19999
+check "mock model server listens on 127.0.0.1:19999 inside container" wait_mock_model "$c1"
+
+code=$(core_api POST /v1/me/agents "$admin_session" '{"display_name":"E2E Runtime Tutor","hosting":"runtime"}' "$work/rt-agent.json")
+check "Runtime agent created" is "$code" 200
+rt_agent_id=$(jq -r '.result.actor_id' "$work/rt-agent.json")
+
+code=$(core_api POST "/v1/courses/${course_id}/delegates" "$admin_session" \
+  "{\"actor_id\":\"${rt_agent_id}\",\"preset\":\"course_tutor\"}" "$work/rt-del.json")
+check "Runtime agent delegated as course_tutor" is "$code" 200
+
+cat > "$work/tutor.yaml" <<YAML
+agent:
+  id: e2e-tutor
+core:
+  base_url: "http://127.0.0.1"
+  transport: mcp
+  agent_id: "${rt_agent_id}"
+model:
+  adapter: openai_chat
+  provider: openai_compatible
+  model: e2e-model
+  base_url: "http://127.0.0.1:19999/v1"
+  key_ref: "secret://mock/key"
+  params:
+    max_output_tokens: 1000
+tools:
+  mode: derived
+  writes: false
+YAML
+docker cp "$work/tutor.yaml" "$c1:/tmp/tutor.yaml"
+docker exec "$c1" install -g 65532 -m 640 /tmp/tutor.yaml /config/tutor.yaml
+
+check "runtime check --live succeeds against local Core and mock model" \
+  docker exec "$c1" /usr/local/bin/aishie-ctl runtime check --live
+
+docker exec "$c1" s6-svc -h /run/service/runtime
+check "Runtime reloads e2e-tutor on SIGHUP" wait_runtime_agent "$c1" e2e-tutor
+
+code=$(core_api POST /v1/auth/assertion "$student_session" '{"audience":"http://127.0.0.1/runtime"}' "$work/assertion.json")
+check "student obtains Core Ed25519 assertion for http://127.0.0.1/runtime" is "$code" 200
+assertion=$(jq -r '.assertion' "$work/assertion.json")
+if [ -z "$assertion" ] || [ "$assertion" = null ]; then echo "e2e: missing assertion" >&2; exit 1; fi
+
+# Verify /runtime/api/* rejects cookie-only auth (Nginx strips Cookie: header).
+cookie_only_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+  -H "$host_hdr" \
+  -H "Cookie: ais_session=${student_session}" \
+  -H 'Content-Type: application/json' \
+  -d "{\"agent_id\":\"${rt_agent_id}\",\"body\":\"no bearer\",\"idempotency_key\":\"cookie-only\"}" \
+  "${base}/runtime/api/v1/courses/${course_id}/conversations")
+check "/runtime/api/* rejects browser cookie without Bearer assertion" is "$cookie_only_code" 401
+
+# Create conversation with Bearer assertion (plus decoy Cookie that Nginx must strip).
+conv_code=$(curl -sS -o "$work/conv.json" -w '%{http_code}' \
+  -H "$host_hdr" \
+  -H "Authorization: Bearer ${assertion}" \
+  -H "Cookie: ais_session=${student_session}; evil=leak" \
+  -H 'Content-Type: application/json' \
+  -d "{\"agent_id\":\"${rt_agent_id}\",\"body\":\"How does quicksort choose a pivot?\",\"idempotency_key\":\"e2e-basic\"}" \
+  "${base}/runtime/api/v1/courses/${course_id}/conversations")
+check "POST /runtime/api/v1/courses/:id/conversations succeeds" is_200_or_201 "$conv_code"
+conv_id=$(jq -r '.conversation.id' "$work/conv.json")
+if [ -z "$conv_id" ] || [ "$conv_id" = null ]; then echo "e2e: missing conversation.id" >&2; exit 1; fi
+
+# Consume live conversation SSE stream via Nginx /runtime/api/*.
+: > "$work/sse.out"
+curl -sS -N --max-time 30 \
+  -H "$host_hdr" \
+  -H "Authorization: Bearer ${assertion}" \
+  "${base}/runtime/api/v1/courses/${course_id}/conversations/${conv_id}/stream" \
+  > "$work/sse.out" 2>"$work/sse.err" &
+sse_pid=$!
+
+sse_done=0
 for _ in $(seq 1 60); do
-  if aishie compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$work/root.crt" 2>/dev/null &&
-    [ -s "$work/root.crt" ] &&
-    curl -fsS --noproxy '*' --max-time 5 -o /dev/null --resolve "$name:443:127.0.0.1" --cacert "$work/root.crt" "https://$name/healthz" 2>/dev/null; then
+  if grep -q 'event: message' "$work/sse.out"; then
+    sse_done=1
     break
   fi
-  sleep 1
+  sleep 0.5
 done
-chmod 644 "$work/root.crt"
+kill "$sse_pid" >/dev/null 2>&1 || true
+wait "$sse_pid" >/dev/null 2>&1 || true
 
-# get NAME URL [CURL ARGS...]: the status in $status, the headers in
-# $work/NAME.headers, the body in $work/NAME.body; NAME.body is also $body.
-status='' body=''
-get() {
-  local n=$1 url=$2
-  shift 2
-  status=$(curl -sS --noproxy '*' --max-time 10 --resolve "$name:443:127.0.0.1" --resolve "$name:80:127.0.0.1" \
-    --cacert "$work/root.crt" -D "$work/$n.headers" -o "$work/$n.body" -w '%{http_code}' "$@" "$url") || status=000
-  body=$(cat "$work/$n.body" 2>/dev/null || true)
-}
-header() {
-  tr -d '\r' < "$work/$1.headers" | awk -v f="$2" 'BEGIN { f = tolower(f) } { i = index($0, ":") } i && tolower(substr($0, 1, i - 1)) == f { v = substr($0, i + 1); sub(/^[ \t]+/, "", v); v2 = v } END { print v2 }'
-}
-json() { jq -r "$1" <<< "$body" 2>/dev/null || true; }
+check "Runtime conversation SSE emits event: draft and event: message" \
+  check_sse_events "$sse_done" "$work/sse.out"
 
-get core-own http://127.0.0.1:8080/healthz
-core_commit=$(json .commit)
-get runtime-own http://127.0.0.1:9090/healthz
-runtime_health=$body
-get web-own-index http://127.0.0.1:8081/
-web_index=$body
-get web-own-version http://127.0.0.1:8081/version.json
-web_version=$body
+msg_code=$(curl -sS -o "$work/messages.json" -w '%{http_code}' \
+  -H "$host_hdr" \
+  -H "Authorization: Bearer ${assertion}" \
+  "${base}/runtime/api/v1/courses/${course_id}/conversations/${conv_id}/messages?limit=50")
+check "GET conversation messages succeeds" is "$msg_code" 200
+check "assistant message includes mock answer, sources_stated, sources, and token usage" jq_e '
+  any(.messages[]; .role == "assistant" and (.body | contains("Quicksort chooses a pivot.")) and .sources_stated == true and (.sources | length) > 0 and .usage.input > 0 and .usage.output > 0)
+' "$work/messages.json"
 
-get healthz "https://$name/healthz"
-check "/healthz answers 200 over HTTPS, with the certificate of Caddy's authority for $name" is "$status" 200
-check "/healthz is Core's: status ok, its schema, and the commit Core reports on 127.0.0.1:8080" \
-  is "$(json '[.status, (.schema_version | type), .commit] | join(" ")')" "ok number $core_commit"
+echo "== Step 6: Graceful shutdown sequence (docker stop -t 60) & warm restart"
+docker stop -t 60 "$c1" >/dev/null
+docker logs "$c1" > "$work/c1.logs" 2>&1
 
-get index "https://$name/"
-check "/ answers 200" is "$status" 200
-check "/ is the web's index.html" is "$body" "$web_index"
-check "/ is the app" grep -q '<div id="app"' "$work/index.body"
-check "/ may be framed by the app's own pages alone (FRAME_ANCESTORS unset)" \
-  is "$(header index Content-Security-Policy)" "frame-ancestors 'self'"
-check "/ is Cache-Control: no-cache" is "$(header index Cache-Control)" no-cache
-get deep "https://$name/courses/0f1e2d3c/assignments?tab=rubric"
-check "an app route is index.html too" is "$body" "$web_index"
-get version "https://$name/version.json"
-check "/version.json is the web's" is "$body" "$web_version"
+c1_state=$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$c1")
+check "cold container exited cleanly on SIGTERM (exit 0, not OOM)" is "$c1_state" "0 false"
 
-get tools "https://$name/v1/tools"
-check "/v1/tools answers 200 as Core, in JSON" is "$status $(header tools Content-Type | cut -d';' -f1) $(json 'type')" "200 application/json object"
-get methods "https://$name/v1/auth/methods"
-case $status in
-  200) check "/v1/auth/methods says: password, no single sign-on" is "$(jq -c '{password, sso}' <<< "$body" 2>&1)" '{"password":true,"sso":null}' ;;
-  404) check "/v1/auth/methods is Core's 404 (a Core from before the route), not the app" \
-    like "$(header methods Content-Type)" 'application/json*' ;;
-  *) fail "/v1/auth/methods answers $status: $body" ;;
-esac
-get mcp "https://$name/mcp" -X POST -H 'Content-Type: application/json' -d '{}'
-check "/mcp is Core's: it wants a token" is "$status" 401
-# An MCP client asks these before it signs in with OAuth: Core's metadata for
-# /mcp and its client_credentials token endpoint (or Core's 404 on a Core from
-# before OAuth), never the web's page.
-get oauth-resource "https://$name/.well-known/oauth-protected-resource"
-case $status in
-  200) check "/.well-known/oauth-protected-resource names https://$name/mcp and https://$name" \
-    is "$(jq -c '{resource, authorization_servers}' <<< "$body" 2>&1)" "{\"resource\":\"https://$name/mcp\",\"authorization_servers\":[\"https://$name\"]}" ;;
-  404) check "/.well-known/oauth-protected-resource is Core's 404 (a Core from before OAuth), not the app" \
-    is "$(header oauth-resource Content-Type | cut -d';' -f1)" application/json ;;
-  *) fail "/.well-known/oauth-protected-resource answers $status: $body" ;;
-esac
-get oauth-server "https://$name/.well-known/oauth-authorization-server"
-case $status in
-  200) check "/.well-known/oauth-authorization-server names https://$name and its token endpoint" \
-    is "$(jq -c '{issuer, token_endpoint, has_client_credentials: ((.grant_types_supported // []) | index("client_credentials") != null)}' <<< "$body" 2>&1)" "{\"issuer\":\"https://$name\",\"token_endpoint\":\"https://$name/v1/oauth/token\",\"has_client_credentials\":true}" ;;
-  404) check "/.well-known/oauth-authorization-server is Core's 404 (a Core from before OAuth), not the app" \
-    is "$(header oauth-server Content-Type | cut -d';' -f1)" application/json ;;
-  *) fail "/.well-known/oauth-authorization-server answers $status: $body" ;;
-esac
-get wellknown "https://$name/.well-known/oauth-protected-resource/mcp"
-check "/.well-known/oauth-protected-resource/mcp is Core's 404, not the app" is "$status $(header wellknown Content-Type | cut -d';' -f1)" "404 application/json"
-
-# The first administrator, with the password on standard input, who then
-# signs in with it through Caddy (POST /v1/auth/login), as the web's sign-in
-# page does, and calls the API with the session Core gives: people hold no
-# API tokens, only agents do. Bootstrap's standard output goes nowhere: a
-# Core from before that prints one for root there, which is never read. The
-# password and the session stay in this shell, and reach curl on its
-# standard input.
-password=$(openssl rand -hex 16)
-if in_actions; then echo "::add-mask::$password"; fi
-if printf '%s\n' "$password" | aishie core bootstrap --name Root --email root@e2e.test --password-stdin >/dev/null 2>"$work/bootstrap.err"; then
-  ok "aishie core bootstrap makes the first administrator"
-else
-  cat "$work/bootstrap.err" >&2
-  fail "aishie core bootstrap makes the first administrator"
-fi
-get anonymous "https://$name/v1/actors"
-check "/v1/actors refuses a call with no token" is "$status" 401
-get signin "https://$name/v1/auth/login" -H 'Content-Type: application/json' --data-binary @- \
-  <<< "$(printf '{"email":"root@e2e.test","password":"%s"}' "$password")"
-unset password
-session=$(header signin Set-Cookie | sed -n 's/^ais_session=\([^;]*\).*/\1/p')
-rm -f "$work/signin.headers"
-if in_actions && [ -n "$session" ]; then echo "::add-mask::$session"; fi
-check "the administrator signs in with the email and password given to bootstrap, and is given a session" \
-  is "$status $(json .password_change_required) $([ -n "$session" ] && echo session)" "200 false session"
-# with_session KIND SESSION PATH: the status of GET PATH through Caddy,
-# with the session as a bearer token (bearer) or as the cookie a browser
-# sends (cookie).
-with_session() {
-  local config code
-  case $1 in
-    bearer) config='header = "Authorization: Bearer %s"' ;;
-    cookie) config='cookie = "ais_session=%s"' ;;
-  esac
-  # shellcheck disable=SC2059 # the format is one of the two above
-  code=$(printf "$config\n" "$2" |
-    curl -sS --noproxy '*' --max-time 10 --config - --resolve "$name:443:127.0.0.1" --cacert "$work/root.crt" \
-      -o "$work/session.body" -w '%{http_code}' "https://$name$3") || code=000
-  echo "$code"
-}
-check "/v1/actors answers the administrator, with the session as a bearer token" is "$(with_session bearer "$session" /v1/actors)" 200
-check "/v1/me answers the administrator, with the session's cookie, as the web asks" is "$(with_session cookie "$session" /v1/me)" 200
-unset session
-
-# /runtime/api/* is the runtime's API, on its 9091: its /info answers
-# anyone, for this server's name, the audience Core's assertions name and
-# Core as their issuer (README.md, The runtime's API). The runtime's own
-# endpoints, on 9090, are reachable by no path: each is asked, and answered
-# by something else.
-get runtime-api "https://$name/runtime/api/v1/info"
-check "/runtime/api/v1/info is the runtime's API, for https://$name/runtime, hosting by id, of the commit 127.0.0.1:9090 reports" \
-  is "$status $(json '[.api, .api_version, .audience, .issuer, .features.host_by_id, .features.own_key, .commit] | join(" ")')" \
-  "200 aishie-runtime 1 https://$name/runtime https://$name true true $(jq -r .commit <<< "$runtime_health" 2>/dev/null)"
-for path in /runtime/api/healthz /runtime/api/metrics /runtime/api/status /metrics /status /runtime/healthz; do
-  get leak "https://$name$path"
-  if [ "$status" = 000 ]; then
-    fail "$path is not answered at all"
-  elif grep -q -e '^# HELP' -e '"worker"' -e '"agents"' "$work/leak.body" || [ "$body" = "$runtime_health" ]; then
-    fail "$path reaches the runtime's 9090"
-  else
-    ok "$path does not reach the runtime's 9090 (answers $status)"
-  fi
-done
-get plain "http://$name/healthz"
-check "plain HTTP is sent to HTTPS" is "$status $(header plain Location)" "308 https://$name/healthz"
-
-echo "# the stack"
-ports=$(docker ps -q --filter label=com.docker.compose.project=aishie | xargs docker inspect |
-  jq -r '.[] | (.Name | ltrimstr("/")) as $n | (.NetworkSettings.Ports // {}) | to_entries[] | .key as $p | (.value // [])[] | "\($n) \(.HostIp) \($p)"')
-check "only Caddy is published beyond 127.0.0.1" is "$(awk '$1 !~ /caddy/ && $2 != "127.0.0.1"' <<< "$ports")" ""
-check "Caddy is published on 80, 443 and 443/udp" is "$(awk '$1 ~ /caddy/ && $2 != "127.0.0.1" { print $3 }' <<< "$ports" | sort -u | tr '\n' ' ')" "443/tcp 443/udp 80/tcp "
-check "PostgreSQL is not published" is "$(awk '$1 ~ /postgres/' <<< "$ports")" ""
-web=$(aishie ps -q web)
-check "the web runs as 65532, read-only, with no capability and no new privileges" \
-  is "$(docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$web")" \
-  "65532:65532 true [ALL] [no-new-privileges:true]"
-check "the web is given FRAME_ANCESTORS='self'" \
-  is "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$web" | sed -n 's/^FRAME_ANCESTORS=//p')" "'self'"
-check "the web's own health check passes" is "$(docker inspect -f '{{.State.Health.Status}}' "$web")" healthy
-# core.env reaches Core whole, with the SECRETS_KEY setup-server.sh wrote in
-# it: compared by digest, so that the key is printed nowhere, even when the
-# check fails.
-core=$(aishie ps -q core)
-check "setup-server.sh wrote a SECRETS_KEY of 32 bytes in base64" \
-  is "$(sed -n 's/^SECRETS_KEY=//p' "$ETC/core.env" | base64 -d | wc -c)" 32
-check "Core is given core.env's SECRETS_KEY" \
-  is "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$core" | grep '^SECRETS_KEY=' | sha256sum)" \
-  "$(grep '^SECRETS_KEY=' "$ETC/core.env" | sha256sum)"
-
-# Inside the stack's network, the name is Caddy (its alias there), with the
-# certificate a browser gets: the runtime reaches Core at https://NAME
-# without going out and back in. Asked from the runtime's own network
-# namespace, with its /etc/hosts and Docker's DNS.
-runtime=$(aishie ps -q runtime)
-caddy_ip=$(sed -n 's/^AISHIE_CADDY_IP=//p' "$ETC/aishie.env" | tail -n 1)
-# curl's image is pulled first, and the check's container never pulls: what
-# it prints is curl's alone, not Docker's progress on a machine without it.
-docker pull -q "$CURL_IMAGE" > /dev/null || fail "could not pull $CURL_IMAGE"
-seen=$(docker run --rm --pull never --network "container:$runtime" -v "$work/root.crt:/ca.crt:ro" "$CURL_IMAGE" \
-  -sS --noproxy '*' --max-time 10 --cacert /ca.crt -o /dev/null -w '%{http_code} %{remote_ip}' "https://$name/healthz" 2>&1) || true
-check "from the runtime, https://$name is Caddy ($caddy_ip), with a valid certificate, and Core answers" is "$seen" "200 $caddy_ip"
-
-check "the runtime's role cannot connect to Core's database, nor Core's to the runtime's" \
-  is "$(aishie compose exec -T postgres psql -X -U postgres -d postgres -Atc \
-    "SELECT has_database_privilege('aishie_runtime', 'aishie_core', 'CONNECT') OR has_database_privilege('aishie_core', 'aishie_runtime', 'CONNECT')")" f
-
-echo "# the operator's commands"
-check "aishie core migrate version" aishie core migrate version
-check "aishie runtime check (no agent yet)" aishie runtime check
-check "aishie runtime migrate version" aishie runtime migrate version
-check "aishie backup" aishie backup
-day=$(date +%u)
-# restorable FILE: root's alone, and a dump pg_restore can read.
-restorable() { [ "$(stat -c %a "$1")" = 600 ] && aishie compose exec -T postgres pg_restore --list < "$1" > /dev/null; }
-for s in core runtime; do
-  check "$BACKUPS/$s-daily-$day.dump is a dump PostgreSQL can read, root's alone" restorable "$BACKUPS/$s-daily-$day.dump"
+for sig_msg in "s6: nginx stopped" "s6: core stopped" "s6: runtime stopped" "s6: postgres stopped" \
+  "shutting down" "aishie-runtime stopped" "database system is shut down"; do
+  check "shutdown logs contain «${sig_msg}»" has "$sig_msg" "$work/c1.logs"
 done
 
-# The runtime's credential for Core, which a Core with the agent_runtime
-# service (migration 0025) issued at setup: in the file the runtime reads,
-# printed nowhere, and taken by Core, through Caddy, as the runtime will
-# send it; then issued anew by aishie runtime-credential, the one before
-# refused. The credential stays in files of root's, and reaches curl on its
-# standard input. A Core from before has no such service: setup-server.sh
-# wrote nothing, and said what is left.
-echo "# the runtime's credential for Core"
-cred=$ETC/runtime/secrets/core/agent_runtime
-# service_status FILE: the status of GET .../agents/<an id no agent has>
-# with the credential in FILE: 404 when Core takes it, 401 when it does not.
-service_status() {
-  local code
-  code=$({ printf 'header = "Authorization: Bearer '; tr -d '\n' < "$1"; printf '"\n'; } |
-    curl -sS --noproxy '*' --max-time 10 --config - --resolve "$name:443:127.0.0.1" --cacert "$work/root.crt" \
-      -o /dev/null -w '%{http_code}' "https://$name/v1/services/agent_runtime/agents/00000000-0000-7000-8000-000000000000") || code=000
-  echo "$code"
-}
-# nowhere_in CREDENTIAL FILE...: the credential is in none of the files.
-nowhere_in() { local c=$1; shift; ! grep -qsFf "$c" "$@"; }
-aishie core help > "$work/core-help" 2>/dev/null || true
-if grep -q 'service issue' "$work/core-help"; then
-  check "setup-server.sh gave the runtime its credential: one aissvc_ line, 0600, the runtime's user's" \
-    is "$(stat -c '%a %u:%g' "$cred") $(wc -l < "$cred") $(grep -cEx 'aissvc_[A-Za-z0-9_-]+' "$cred")" "600 65532:65532 1 1"
-  check "... printed nowhere: not in setup-server.sh's output, nor aishie-update's log" nowhere_in "$cred" "$work/setup.out" "$LOG_FILE"
-  check "... and Core takes it (404 for an id no agent has, not 401)" is "$(service_status "$cred")" 404
-  cp -p "$cred" "$work/before.cred"
-  runtime_before=$(aishie ps -q runtime)
-  aishie runtime-credential > "$work/rotate.out" 2>&1 || { cat "$work/rotate.out" >&2; fail "aishie runtime-credential failed"; }
-  check "aishie runtime-credential issued another, in its place, 0600, the runtime's user's" \
-    is "$(cmp -s "$cred" "$work/before.cred" && echo same) $(stat -c '%a %u:%g' "$cred") $(grep -cEx 'aissvc_[A-Za-z0-9_-]+' "$cred")" " 600 65532:65532 1"
-  check "... printed nowhere" nowhere_in "$cred" "$work/rotate.out"
-  check "... which Core takes" is "$(service_status "$cred")" 404
-  check "... and the one before is revoked" is "$(service_status "$work/before.cred")" 401
-  check "... and the runtime was recreated" test "$(aishie ps -q runtime)" != "$runtime_before"
-  rm -f "$work/before.cred"
-else
-  ok "Core has no agent_runtime service yet (a release from before migration 0025)"
-  check "... so setup-server.sh wrote no credential, and said what is left" \
-    is "$([ -e "$cred" ] && echo written) $(grep -c '^     aishie runtime-credential$' "$work/setup.out")" " 1"
-fi
+line_of() { grep -nF -- "$1" "$work/c1.logs" | head -n 1 | cut -d: -f1; }
+l_nginx=$(line_of "s6: nginx stopped")
+l_core=$(line_of "s6: core stopped")
+l_runtime=$(line_of "s6: runtime stopped")
+l_pg=$(line_of "s6: postgres stopped")
+check "shutdown order runs nginx -> core & runtime -> postgres" \
+  check_shutdown_order "$l_nginx" "$l_core" "$l_runtime" "$l_pg"
 
-# Behind Cloudflare, on this machine's Caddy: FRONT_PROXY=cloudflare and
-# FRONT_PROXY_ONLY=yes, applied by aishie front-proxy with Cloudflare's
-# addresses as it fetches them (or as this copy pins them), which Caddy
-# takes in place, by a reload: it then believes Cloudflare's addresses alone
-# about the visitor's, and the site still answers this machine (through
-# Docker's proxy, from a private address) and the runtime (from the stack's
-# own network). Then nothing in front again, as before. The name is neither
-# public nor proxied: what is said of its challenge path is not checked.
-echo "# behind Cloudflare"
-cp "$ETC/aishie.env" "$work/aishie.env"
-printf 'FRONT_PROXY=cloudflare\nFRONT_PROXY_ONLY=yes\n' >> "$ETC/aishie.env"
-aishie front-proxy > "$work/front-proxy.out" 2>&1 || { cat "$work/front-proxy.out" >&2; fail "aishie front-proxy, behind Cloudflare"; }
-check "aishie front-proxy has Caddy reload with Cloudflare's addresses" grep -q "Caddy reloaded with them" "$work/front-proxy.out"
-# Caddy's admin endpoint, localhost:2019, listens on 127.0.0.1 alone; the
-# image's busybox wget may take localhost for ::1, and tries no other. What
-# wget says, if it fails, is in the log above the check.
-live=$(aishie compose exec -T caddy wget -qO- http://127.0.0.1:2019/config/apps/http/servers/srv0) || live=
-check "... which Caddy runs with: Cloudflare's ranges trusted, strictly, the visitor's address from CF-Connecting-IP" \
-  is "$(jq -c '[(.trusted_proxies.ranges | length > 10), .trusted_proxies_strict, .client_ip_headers]' <<< "${live:-null}" 2>&1)" '[true,1,["CF-Connecting-IP","X-Forwarded-For"]]'
-get front-proxy-healthz "https://$name/healthz"
-check "... and the site still answers this machine, through Docker's proxy (FRONT_PROXY_ONLY=yes)" is "$status $(json .status)" "200 ok"
-# The runtime as it runs now: aishie runtime-credential recreated it.
-runtime=$(aishie ps -q runtime)
-seen=$(docker run --rm --pull never --network "container:$runtime" -v "$work/root.crt:/ca.crt:ro" "$CURL_IMAGE" \
-  -sS --noproxy '*' --max-time 10 --cacert /ca.crt -o /dev/null -w '%{http_code}' "https://$name/healthz" 2>&1) || true
-check "... and the runtime, from the stack's own network" is "$seen" 200
-cp "$work/aishie.env" "$ETC/aishie.env"
-aishie front-proxy > "$work/front-proxy.out" 2>&1 || { cat "$work/front-proxy.out" >&2; fail "aishie front-proxy, with nothing in front again"; }
-check "with nothing in front again, Caddy's front-proxy/ is this copy's, and Caddy reloaded with it" \
-  is "$(cmp -s "$APP/caddy/front-proxy/global.caddy" "$root/caddy/front-proxy/global.caddy" && cmp -s "$APP/caddy/front-proxy/site.caddy" "$root/caddy/front-proxy/site.caddy" && echo same) $(grep -c 'Caddy reloaded with them' "$work/front-proxy.out")" "same 1"
-get front-proxy-healthz "https://$name/healthz"
-check "... and the site answers" is "$status" 200
+docker run -d --name "$c2" \
+  -p "127.0.0.1:${port}:80" \
+  -e PUBLIC_URL=http://127.0.0.1 \
+  -e "FRAME_ANCESTORS='self' https://lms.e2e.example" \
+  -e SHUTDOWN_GRACE=5s \
+  -e AISHIE_SECRET_MOCK_KEY=e2e-mock-key \
+  -v "$vol_pg:/var/lib/postgresql" \
+  -v "$vol_data:/data" \
+  -v "$vol_secrets:/secrets" \
+  -v "$vol_config:/config" \
+  "$IMAGE" >/dev/null
 
-# Nothing new on the channels: a second run does nothing, and neither does
-# `docker compose up -d`, as after a reboot: what runs is pinned by digest.
-echo "# again"
-before=$(docker ps -q --no-trunc --filter label=com.docker.compose.project=aishie | sort)
-log_before=$(cat "$LOG_FILE")
-"$BIN/aishie-update" > "$work/again" 2>&1 || { cat "$work/again" >&2; fail "the second aishie-update failed"; }
-check "a second aishie-update finds the three up to date" is "$(grep -c ': up to date, ' "$work/again" || true)" 3
-check "... logs nothing" is "$(cat "$LOG_FILE")" "$log_before"
-"$BIN/aishie-update" --dry-run > "$work/dry" 2>&1 || fail "aishie-update --dry-run failed: $(cat "$work/dry")"
-check "aishie-update --dry-run would do nothing" is "$(grep -c ': up to date, ' "$work/dry" || true)" 3
-aishie compose up -d > "$work/up" 2>&1 || { cat "$work/up" >&2; fail "aishie compose up -d failed"; }
-check "... and neither run nor docker compose up -d recreated a container" \
-  is "$(docker ps -q --no-trunc --filter label=com.docker.compose.project=aishie | sort)" "$before"
+check "warm container restarts healthy against persistent volumes" wait_healthy "$c2"
 
-if [ "$failed" != 0 ]; then
-  diagnose
-  echo "# e2e: failed (above)" >&2
-  exit 1
-fi
-echo "# e2e: all passed"
+docker logs "$c2" > "$work/c2.logs" 2>&1
+check "warm boot preserves existing agent_runtime credential without re-issuing" \
+  has "init-credential: /secrets/core/agent_runtime already present; leaving unchanged" "$work/c2.logs"
+check "PostgreSQL confirms prior clean shutdown on warm restart" \
+  has "database system was shut down at" "$work/c2.logs"
+
+cred_sha_after=$(docker exec "$c2" sha256sum /secrets/core/agent_runtime | cut -d ' ' -f 1)
+check "agent_runtime credential checksum matches across container restart" is "$cred_sha_before" "$cred_sha_after"
+
+warm_login_code=$(curl -sS -D "$work/wlogin.hdr" -o "$work/wlogin.json" -w '%{http_code}' \
+  -H "$host_hdr" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
+  "${base}/v1/auth/login")
+check "root admin signs in after container recreation without re-bootstrapping" is "$warm_login_code" 200
+warm_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/wlogin.hdr")
+code=$(core_api GET /v1/courses "$warm_session" "" "$work/warm-courses.json")
+check "course persists across warm container restart" check_warm_course "$code" "$course_id" "$work/warm-courses.json"
+
+docker stop -t 60 "$c2" >/dev/null
+c2_state=$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$c2")
+check "warm container exited cleanly on SIGTERM" is "$c2_state" "0 false"
+
+echo "e2e: all ${passed} checks passed"

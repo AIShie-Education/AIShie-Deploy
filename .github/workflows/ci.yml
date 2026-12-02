@@ -1,12 +1,8 @@
 name: CI
 
-# Runs on every pull request and on main, and every day: the images the stack
-# runs move on their own (each repository's :edge), so the end to end shows
-# when the stack stops working with them, pushed or not. Nothing here reaches
-# a server: servers pull their updates themselves (README.md).
-#
-# Every check but the end to end calls a Makefile target, so `make ci`
-# locally is the same thing.
+# Runs on every pull request and on main, and daily to catch drift against
+# upstream :edge releases. Every check but the end-to-end suite calls a
+# Makefile target, so `make ci` locally runs the exact same checks.
 
 on:
   pull_request:
@@ -16,8 +12,6 @@ on:
     - cron: "41 4 * * *" # daily
   workflow_dispatch:
 
-# A newer push to a pull request makes the older run moot; every push to
-# main is checked in a run of its own.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -25,8 +19,6 @@ concurrency:
 permissions:
   contents: read
 
-# Each run block is bash with -o pipefail: a pipeline fails when any command
-# in it does, not only when its last one does.
 defaults:
   run:
     shell: bash
@@ -36,7 +28,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # actionlint, by `go run` at the version the Makefile names.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27"
@@ -48,8 +39,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # aishie-update, aishie and setup-server.sh against stand-ins for
-      # docker, curl, flock, apt and systemctl.
       - run: make test
 
   config:
@@ -57,25 +46,73 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker compose version
-      # docker compose config against the example settings, and caddy
-      # validate and adapt of the Caddyfile, in Caddy's image.
       - run: make config
 
-  # The whole stack, for real, on this runner, which is thrown away after:
-  # setup-server.sh as root with the real :edge images, the first update,
-  # then every route through Caddy with its local authority, the runtime's
-  # way to Core by the name inside the network, the operator's commands, and
-  # a second update that does nothing (tests/e2e.sh).
   e2e:
-    name: end to end, with the :edge images
-    needs: [test, config]
+    name: end to end, single-tenant container
+    needs: [lint, test, config]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # As root, as the server does it, with no login: the three packages
-      # are public, as servers pull them, and tests/e2e.sh says what to do
-      # if one is refused.
-      - run: sudo --preserve-env=GITHUB_ACTIONS tests/e2e.sh
+
+      - id: probe
+        name: Check upstream edge release availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          missing=""
+          for repo in AIShie-Core AIShie-Agent-Runtime AIShie-Frontend; do
+            if ! gh release view edge -R "AIShie-Education/$repo" --json assets --jq '.assets | length' 2>/dev/null | grep -Eq '^[1-9][0-9]*$'; then
+              missing="${missing:+$missing, }AIShie-Education/$repo"
+            fi
+          done
+          if [ -z "$missing" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "missing=$missing" >> "$GITHUB_OUTPUT"
+            echo "::notice::Upstream edge release assets not yet published for: $missing"
+          fi
+
+      - name: Download upstream edge artifacts
+        if: steps.probe.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fetch-artifacts.sh \
+            --core edge \
+            --runtime edge \
+            --frontend edge \
+            --arch amd64 \
+            --out artifacts
+
+      - if: steps.probe.outputs.ready == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build single-tenant container for E2E
+        if: steps.probe.outputs.ready == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: aishie-tenant:ci
+          cache-from: type=gha
+
+      - name: Run single-tenant E2E against locally built image
+        if: steps.probe.outputs.ready == 'true'
+        run: tests/e2e.sh aishie-tenant:ci
+
+      - name: Run single-tenant E2E against published edge image (bootstrap fallback)
+        if: steps.probe.outputs.ready != 'true'
+        run: |
+          img="ghcr.io/aishie-education/aishie-tenant:edge"
+          if docker pull -q "$img" >/dev/null 2>&1; then
+            tests/e2e.sh "$img"
+          else
+            echo "::notice::Skipping single-tenant container E2E during initial bootstrap: missing upstream edge assets (${{ steps.probe.outputs.missing }}) and $img is not published yet."
+          fi

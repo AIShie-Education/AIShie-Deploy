@@ -3,30 +3,22 @@
 How an AIshie server runs: one Docker Compose stack per server, which the
 server keeps up to date itself by pulling images from GitHub's registry.
 
-The stack is five containers on one network:
+The stack is two containers on one network:
 
 | Service | Image | Listens |
 | --- | --- | --- |
 | `caddy` | `caddy:2` | 80 and 443 on every interface: HTTPS for the server's name |
-| `core` | `ghcr.io/aishie-education/aishie-core` | 8080, published on 127.0.0.1 only |
-| `runtime` | `ghcr.io/aishie-education/aishie-agent-runtime` | 9090 on 127.0.0.1 only; 9091, [its API](#the-runtimes-api) for the front end, to Caddy alone |
-| `web` | `ghcr.io/aishie-education/aishie-frontend` | 8080, published on 127.0.0.1:8081 only |
-| `postgres` | `postgres:18` | 5432, on the stack's network alone |
+| `tenant` | `ghcr.io/aishie-education/aishie-tenant` | 80 (published on `127.0.0.1:8080` only); bundles PostgreSQL 18 (`127.0.0.1:5432`), Core (`127.0.0.1:8080`), Agent Runtime (`127.0.0.1:9090` / `9091`), Web frontend, and Nginx behind `s6-overlay` |
 
-Caddy sends `/v1/*`, `/mcp`, `/mcp/*` and `/healthz` to Core (not
-compressed: MCP streams), `/runtime/api/*` to the runtime's API without the
-browser's `Cookie` header, and everything else to the web front end, each
-with `X-Forwarded-For` saying the one address Caddy takes the client to be.
-The runtime's own `/healthz`, `/metrics` and `/status` are never routed. A
+Caddy terminates TLS for `HOST` and forwards traffic to `tenant:80`. Inside `tenant`, Nginx routes `/v1/*`, `/mcp`, `/mcp/*`, `/healthz`, and `/.well-known/oauth-*` / `openid-configuration` to Core (`127.0.0.1:8080`, unbuffered), routes `/runtime/api/*` to the runtime's API (`127.0.0.1:9091`, unbuffered, with browser `Cookie` stripped), and serves the compiled frontend assets (`Cache-Control: immutable` for `/assets/*` and SPA fallback with `no-cache` and dynamic `Content-Security-Policy: frame-ancestors ${FRAME_ANCESTORS}`), forwarding `X-Forwarded-For` from Caddy cleanly. The runtime's internal `/healthz`, `/metrics`, and `/status` on `9090` are never proxied. A
 server whose own address is blocked where its users are, as in mainland
 China, can be put behind Cloudflare
 ([Behind Cloudflare](#behind-cloudflare-for-visitors-in-mainland-china)).
 
 Updates are pulled, not pushed: `aishie-update`, on a systemd timer every
-five minutes, looks at the tag each service follows, and deploys a new image
-by a safe sequence (a backup, the migrations, the switch, the health check,
-and a rollback if it fails). An edge server, such as test.aishie.app,
-follows `:edge`, the tip of each repository's `main` once its checks pass; a
+five minutes, looks at `TENANT_IMAGE` (`ghcr.io/aishie-education/aishie-tenant`), and deploys a new digest
+by a safe sequence (agent check, schema compatibility check, backups of `aishie_core` and `aishie_runtime`, recreate `tenant`, health check on `127.0.0.1:8080`, and rollback if it fails). An edge server, such as test.aishie.app,
+follows `:edge`, assembled by `AIShie-Deploy`'s Packer workflow from the tip of each repository's `main`; a
 stable one, a school's site, follows releases, changed by hand. No workflow of GitHub's reaches the server.
 
 ## What is where
@@ -142,43 +134,39 @@ institution allows for that.
 6. The day after, check that the nightly backup ran:
    `ls -l /var/backups/aishie/*-daily-*`.
 
-For stable, the same with `stable`. Its channels start empty: set
-each to a release in `/etc/aishie/aishie.env`, such as
-`CORE_IMAGE=ghcr.io/aishie-education/aishie-core:1.2.3`, then run
+For stable, the same with `stable`. Its channel starts empty: set
+`TENANT_IMAGE` to a release in `/etc/aishie/aishie.env`, such as
+`TENANT_IMAGE=ghcr.io/aishie-education/aishie-tenant:1.2.3`, then run
 `aishie-update`.
 
 ## How updates happen
 
 `aishie-update.timer` runs `aishie-update` every five minutes (with up to a
 minute's random delay; a run missed while the server was off happens at
-boot). One run takes a lock, then, for Core, the runtime and the web in
-that order:
+boot). One run takes a lock, then for the `tenant` service:
 
-1. It pulls the tag the service's channel names (`CORE_IMAGE`,
-   `RUNTIME_IMAGE`, `WEB_IMAGE` in `aishie.env`) and reads the digest of that
-   repository it names now.
+1. It pulls the tag `TENANT_IMAGE` names in `aishie.env` and reads the digest
+   of `ghcr.io/aishie-education/aishie-tenant` it points to.
 2. The digest that runs already: nothing to do. A digest recorded as failed:
    nothing either, said once in the log, until the channel names another
-   digest or someone runs `aishie-update --retry SERVICE`.
+   digest or someone runs `aishie-update --retry tenant`.
 3. Anything else is deployed:
-   - **Core:** the image must be of `ghcr.io/aishie-education/aishie-core`
-     by name, and its `org.opencontainers.image.source` label must be
-     AIShie-Core's repository. Its `version` gives the version and commit,
-     and its `migrate version` where its migrations stop (see 4). The
-     database `aishie_core` is dumped to
-     `/var/backups/aishie/core-deploy-<UTC time>.dump` (written as `.part`,
-     renamed once whole; the last ten kept). A dump that fails stops the run
-     with nothing changed. `migrate up` and `seed` run in one-off
-     containers of the new image. Core is recreated on it, and `/healthz`
-     on 127.0.0.1:8080 must report status `ok` with the new version and
-     commit within a minute.
-   - **The runtime:** the same, with `aishie runtime check` of the agents'
-     configuration, by the new image with the same mounts, before the
-     backup; its own database `aishie_runtime`; `migrate up` and no seed;
-     and its `/healthz` on 127.0.0.1:9090.
-   - **The web:** the same checks of its name and label; recreated; its
-     `/version.json` on 127.0.0.1:8081 must report the commit of its
-     `org.opencontainers.image.revision` label.
+   - The image must be of `ghcr.io/aishie-education/aishie-tenant` by name,
+     and its `org.opencontainers.image.source` label must be `AIShie-Deploy`'s
+     repository. `aishie-ctl version` gives the bundled Core, Runtime, and Web
+     versions and commits, and `aishie-ctl runtime check` validates the agents'
+     configuration against the new image before stopping the running container.
+   - When `tenant` is already running, `aishie-ctl core migrate version` checks
+     Core schema compatibility (stopping downgrades past Core migration 0027),
+     and both `aishie_core` and `aishie_runtime` are backed up with `pg_dump`
+     to `/var/backups/aishie/{core,runtime}-deploy-<UTC time>.dump` (written as
+     `.part`, renamed once whole; the last ten kept).
+   - `tenant` is recreated (`stop_grace_period: 60s`): `s6-overlay` initializes
+     PostgreSQL 18 on `127.0.0.1:5432` if empty, runs Core migrations + seed,
+     issues `agent_runtime`'s Core credential if missing, runs Runtime
+     migrations, and starts `core`, `runtime`, and `nginx`.
+   - `127.0.0.1:8080/healthz`, `127.0.0.1:8080/runtime/api/v1/info`, and
+     `127.0.0.1:8080/version.json` must report status `ok` and matching commits.
 4. A new version that does not report healthy is replaced by the one before
    it, which is waited for in turn, and its digest is recorded as failed.
    The version before can take over because the migrations went in before
@@ -226,16 +214,14 @@ As root on the server:
 | `aishie storage` | where Core keeps uploaded files; `check`, `cors`, and `migrate`, which moves them ([Where uploaded files are kept](#where-uploaded-files-are-kept)) |
 | `aishie front-proxy` | `FRONT_PROXY` in `aishie.env` written into Caddy's settings, Cloudflare's addresses fetched again, and whether Let's Encrypt reaches Caddy through Cloudflare ([Behind Cloudflare](#behind-cloudflare-for-visitors-in-mainland-china)) |
 
-`curl -s 127.0.0.1:8080/healthz`, `curl -s 127.0.0.1:9090/healthz` and
-`curl -s 127.0.0.1:8081/version.json` say what each runs;
+`curl -s 127.0.0.1:8080/healthz`, `curl -s 127.0.0.1:8080/runtime/api/v1/info` and
+`curl -s 127.0.0.1:8080/version.json` say what the running `tenant` container serves;
 `curl -s https://HOST/runtime/api/v1/info`, that the runtime's API answers
 through Caddy ([The runtime's API](#the-runtimes-api)). The runtime's
-`migrate up` is `aishie-update`'s to run, and its `migrate down` is never
-for a server: it takes away every piece of the runtime's state.
+`migrate up` runs automatically inside `tenant` via `s6-overlay`.
 
-**Changing a setting:** edit the env file, then recreate that service with
-the image it runs: `aishie compose up -d core` (or `runtime`, or `web` for
-`FRAME_ANCESTORS`). A restart does not read the file again. Each file is one
+**Changing a setting:** edit the env file, then recreate `tenant`:
+`aishie compose up -d --force-recreate tenant`. A restart does not re-run `init-env`. Each file is one
 `NAME=value` per line, with no `export` and no comment after a value.
 Docker Compose reads them, not `docker run --env-file`, and that differs
 from what Core's own docs say: Compose takes a value as written, spaces
