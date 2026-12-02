@@ -55,8 +55,9 @@ check() {
     if [ -s "$work/proc_report.json" ]; then
       jq -c '{targets: (.targets | map_values({pid, uid, keys})), listens}' "$work/proc_report.json" >&2 || true
     fi
-    docker logs "$c1" >&2 || true
-    docker logs "$c2" >&2 2>/dev/null || true
+    docker logs --tail 50 "$c1" >&2 || true
+    docker logs --tail 50 "$c2" >&2 2>/dev/null || true
+    echo "FAIL: $label" >&2
     exit 1
   fi
 }
@@ -214,10 +215,12 @@ pick_port() {
 port=$(pick_port)
 base="http://127.0.0.1:${port}"
 host_hdr="Host: 127.0.0.1"
-idem_seq=0
 next_idem() {
-  idem_seq=$((idem_seq + 1))
-  printf 'e2e-idem-%s-%s' "$suffix" "$idem_seq"
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    openssl rand -hex 16
+  fi
 }
 
 wait_healthy() {
@@ -239,7 +242,10 @@ core_api() {
     opts+=(-H "Cookie: ais_session=${cookie}")
   fi
   if [ "$method" != GET ] && [ "$method" != HEAD ]; then
-    opts+=(-X "$method" -H 'Content-Type: application/json' -H "Idempotency-Key: $(next_idem)" -d "${body:-{}}")
+    if [ -z "$body" ]; then
+      body='{}'
+    fi
+    opts+=(-X "$method" -H 'Content-Type: application/json' -H "Idempotency-Key: $(next_idem)" -d "$body")
   fi
   curl "${opts[@]}" "${base}${path}"
 }
@@ -251,6 +257,14 @@ parse_mcp_json() {
   else
     jq -c '.' "$file"
   fi
+}
+
+extract_session_cookie() {
+  sed -n 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]:[[:space:]]*ais_session=\([^;[:space:]]*\).*/\1/p' "$1" | head -n 1 | tr -d '\r'
+}
+
+extract_mcp_sid() {
+  sed -n 's/^[Mm][Cc][Pp]-[Ss][Ee][Ss][Ss][Ii][Oo][Nn]-[Ii][Dd]:[[:space:]]*//p' "$1" | head -n 1 | tr -d '\r'
 }
 
 echo "== Step 1: Cold boot, ports, s6 supervision, UIDs, loopback bindings"
@@ -472,7 +486,7 @@ login_code=$(curl -sS -D "$work/login.hdr" -o "$work/login.json" -w '%{http_code
   -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
   "${base}/v1/auth/login")
 check "root admin signs in via Nginx" http_ok "$login_code" "$work/login.json"
-admin_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/login.hdr")
+admin_session=$(extract_session_cookie "$work/login.hdr")
 [ -n "$admin_session" ] || { echo "e2e: empty ais_session cookie" >&2; exit 1; }
 root_id=$(jq -r '.actor_id' "$work/login.json")
 if [ -z "$root_id" ] || [ "$root_id" = null ]; then
@@ -526,7 +540,7 @@ s_login_code=$(curl -sS -D "$work/slogin.hdr" -o "$work/slogin.json" -w '%{http_
   -d "{\"email\":\"student@e2e.test\",\"password\":\"${student_pw}\"}" \
   "${base}/v1/auth/login")
 check "student signs in via Nginx" http_ok "$s_login_code" "$work/slogin.json"
-student_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/slogin.hdr")
+student_session=$(extract_session_cookie "$work/slogin.hdr")
 [ -n "$student_session" ] || { echo "e2e: empty student ais_session cookie" >&2; exit 1; }
 
 code=$(core_api POST "/v1/courses/${course_id}/members" "$admin_session" \
@@ -557,7 +571,7 @@ mcp_init_json=$(parse_mcp_json "$work/mcp-init.raw")
 check "MCP initialize returns serverInfo and protocolVersion" \
   jq_str '.result.protocolVersion != null and .result.serverInfo != null' "$mcp_init_json"
 
-mcp_sid=$(awk 'BEGIN{IGNORECASE=1} /^Mcp-Session-Id:/ { sub(/^[^:]*:[[:space:]]*/,""); gsub(/\r/,""); print; exit }' "$work/mcp-init.hdr")
+mcp_sid=$(extract_mcp_sid "$work/mcp-init.hdr")
 mcp_hdrs=(-H "$host_hdr" -H "Authorization: Bearer ${mcp_tok}" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
 if [ -n "$mcp_sid" ]; then
   mcp_hdrs+=(-H "Mcp-Session-Id: ${mcp_sid}")
@@ -727,7 +741,7 @@ warm_login_code=$(curl -sS -D "$work/wlogin.hdr" -o "$work/wlogin.json" -w '%{ht
   -d "{\"email\":\"root@e2e.test\",\"password\":\"${admin_pw}\"}" \
   "${base}/v1/auth/login")
 check "root admin signs in after container recreation without re-bootstrapping" http_ok "$warm_login_code" "$work/wlogin.json"
-warm_session=$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:[[:space:]]*ais_session=/ { sub(/^[^=]*=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit }' "$work/wlogin.hdr")
+warm_session=$(extract_session_cookie "$work/wlogin.hdr")
 code=$(core_api GET /v1/courses "$warm_session" "" "$work/warm-courses.json")
 check "course persists across warm container restart" check_warm_course "$code" "$course_id" "$work/warm-courses.json"
 
