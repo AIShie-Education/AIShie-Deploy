@@ -345,7 +345,7 @@ check "agent_runtime credential has 0600 65532:65532 and single aissvc_ line" is
 kek_meta=$(docker exec "$c1" sh -eu -c '
   printf "%s %s\n" "$(stat -c "%a %u:%g" /secrets/kek/v1)" "$(base64 -d /secrets/kek/v1 | wc -c)"
 ')
-check "kek/v1 has 0640 root:65532 and decodes to 32 bytes" is "$kek_meta" "640 root:65532 32"
+check "kek/v1 has 0640 0:65532 and decodes to 32 bytes" is "$kek_meta" "640 0:65532 32"
 cred_sha_before=$(docker exec "$c1" sha256sum /secrets/core/agent_runtime | cut -d ' ' -f 1)
 
 echo "== Step 4: Nginx routing, CSP frame-ancestors, cache headers, :9090 hidden"
