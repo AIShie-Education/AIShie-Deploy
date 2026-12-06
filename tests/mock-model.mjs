@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Zero-dependency OpenAI Chat Completions SSE mock server for AIShie single-tenant E2E tests.
 // Exercises a deterministic 3-turn tool loop against Core via Runtime:
-//   Turn 1: tool_call course_materials_search({"query":"quicksort pivot"})
-//   Turn 2: tool_call document_get({"document_id":"<id from tool output>"})
+//   Turn 1: tool_call materials_search({"query":"quicksort pivot"})
+//   Turn 2: tool_call document_read({"view":"get","document_id":"<id from tool output>"})
 //   Turn 3: streamed assistant text chunks + usage -> [DONE]
 
 import http from 'node:http';
@@ -127,7 +127,7 @@ async function handleChatCompletions(req, res) {
             id: 'call_search',
             type: 'function',
             function: {
-              name: 'course_materials_search',
+              name: 'materials_search',
               arguments: JSON.stringify({ query: 'quicksort pivot' }),
             },
           }],
@@ -164,8 +164,8 @@ async function handleChatCompletions(req, res) {
             id: 'call_read',
             type: 'function',
             function: {
-              name: 'document_get',
-              arguments: JSON.stringify({ document_id: documentId }),
+              name: 'document_read',
+              arguments: JSON.stringify({ view: 'get', document_id: documentId }),
             },
           }],
         },

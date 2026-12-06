@@ -587,8 +587,8 @@ curl -fsS "${mcp_hdrs[@]}" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   "${base}/mcp" -o "$work/mcp-tools.raw"
 mcp_tools_json=$(parse_mcp_json "$work/mcp-tools.raw")
-check "MCP tools/list exposes course_materials_search and document_get" \
-  jq_str '[.result.tools[].name] | (index("course_materials_search") != null and index("document_get") != null)' \
+check "MCP tools/list exposes materials_search and document_read" \
+  jq_str '[.result.tools[].name] | (index("materials_search") != null and index("document_read") != null)' \
   "$mcp_tools_json"
 
 # Runtime + Node runner + mock model server inside container.
